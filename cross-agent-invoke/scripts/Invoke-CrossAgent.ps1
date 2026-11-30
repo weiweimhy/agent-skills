@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding(DefaultParameterSetName = "Invoke")]
 param(
     [Parameter(ParameterSetName = "Invoke", Mandatory)]
@@ -135,9 +135,22 @@ function Find-AgentExecutable {
     $overridePath = [Environment]::GetEnvironmentVariable($envVarName)
     if (-not [string]::IsNullOrWhiteSpace($overridePath)) {
         if (Test-Path -LiteralPath $overridePath -PathType Leaf) {
+            $resolvedOverride = (Resolve-Path -LiteralPath $overridePath).Path
+            if ($CanonicalTarget -eq "codex" -and $IsWindows -and
+                [System.IO.Path]::GetExtension($resolvedOverride).Equals(".exe", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $companionHost = Join-Path (Split-Path -Path $resolvedOverride -Parent) "codex-code-mode-host.exe"
+                if (-not (Test-Path -LiteralPath $companionHost -PathType Leaf)) {
+                    return [PSCustomObject]@{
+                        Available  = $false
+                        Executable = $null
+                        Source     = "env:$envVarName (incomplete: missing codex-code-mode-host.exe beside $resolvedOverride)"
+                        EnvVar     = $envVarName
+                    }
+                }
+            }
             return [PSCustomObject]@{
                 Available  = $true
-                Executable = (Resolve-Path -LiteralPath $overridePath).Path
+                Executable = $resolvedOverride
                 Source     = "env:$envVarName"
                 EnvVar     = $envVarName
             }
@@ -150,8 +163,16 @@ function Find-AgentExecutable {
         }
     }
 
+    if ($CanonicalTarget -eq "codex") {
+        return [PSCustomObject]@{
+            Available  = $false
+            Executable = $null
+            Source     = "env:$envVarName (not set)"
+            EnvVar     = $envVarName
+        }
+    }
+
     $pathCommands = switch ($CanonicalTarget) {
-        "codex"       { @("codex") }
         "antigravity" { @("agy") }
         "workbuddy"   { @("codebuddy", "cbc", "workbuddy") }
         "claude"      { @("claude") }
@@ -176,13 +197,6 @@ function Find-AgentExecutable {
 
     $candidates = New-Object System.Collections.Generic.List[string]
     switch ($CanonicalTarget) {
-        "codex" {
-            $candidates.Add((Join-Path $homeDir ".codex/.sandbox-bin/codex.exe"))
-            $candidates.Add((Join-Path $homeDir ".codex/plugins/.plugin-appserver/codex.exe"))
-            if ($roamingApp) { $candidates.Add((Join-Path $roamingApp "npm/codex.cmd")) }
-            $candidates.Add((Join-Path $homeDir ".local/bin/codex.exe"))
-            $candidates.Add((Join-Path $homeDir ".local/bin/codex"))
-        }
         "antigravity" {
             if ($localApp) { $candidates.Add((Join-Path $localApp "Programs/Antigravity CLI/agy.exe")) }
             $candidates.Add((Join-Path $homeDir ".local/bin/agy.exe"))
@@ -400,6 +414,14 @@ $nextChain = "$existingChain->$canonicalTarget"
 
 $resolvedAgent = Find-AgentExecutable -CanonicalTarget $canonicalTarget
 if (-not $resolvedAgent.Available) {
+    if ($canonicalTarget -eq "codex") {
+        throw @"
+未检测到有效的 Codex 环境变量配置（$($resolvedAgent.Source)），已终止调用。
+请先将用户级环境变量 CROSS_AGENT_CODEX_BIN 配置为本机完整的 codex 可执行文件路径（Windows 需确保同目录包含 codex-code-mode-host.exe）：
+  [Environment]::SetEnvironmentVariable("CROSS_AGENT_CODEX_BIN", "<path-to-codex.exe>", "User")
+配置后请重启终端 / 会话，或在当前会话临时设置 `$env:CROSS_AGENT_CODEX_BIN 后重试。
+"@
+    }
     throw "Target agent '$canonicalTarget' CLI not found (source: $($resolvedAgent.Source)). Install the CLI or set `$env:$($resolvedAgent.EnvVar) to its executable path."
 }
 

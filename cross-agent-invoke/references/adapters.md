@@ -23,15 +23,14 @@
 
 `Invoke-CrossAgent.ps1`（执行调用或 `-ListAgents` 排查）按以下顺序解析目标可执行文件：
 
-1. **环境变量显式指定（最高优先级）**：
-   - `CROSS_AGENT_CODEX_BIN`
+1. **环境变量显式指定（最高优先级；`codex` 为必填项）**：
+   - `CROSS_AGENT_CODEX_BIN`（**必填**：调用 `codex` 时强制校验该环境变量是否存在且有效，Windows `.exe` 同步校验同目录包含 `codex-code-mode-host.exe`；未配置则直接终止调用并给出配置提示，不再做多路径猜测）
    - `CROSS_AGENT_ANTIGRAVITY_BIN`
    - `CROSS_AGENT_WORKBUDDY_BIN`
    - `CROSS_AGENT_CLAUDE_BIN`
-2. **系统 `PATH`**：
-   - `codex`、`agy`、`codebuddy` / `cbc` / `workbuddy`、`claude`
-3. **标准安装目录自动兜底**：
-   - `codex`：`$HOME/.codex/.sandbox-bin/codex.exe`、`$HOME/.codex/plugins/.plugin-appserver/codex.exe`、`%APPDATA%/npm/codex.cmd`、`$HOME/.local/bin/codex*`
+2. **系统 `PATH`（非 `codex` 目标）**：
+   - `agy`、`codebuddy` / `cbc` / `workbuddy`、`claude`
+3. **标准安装目录自动兜底（非 `codex` 目标）**：
    - `antigravity`：`%LOCALAPPDATA%/Programs/Antigravity CLI/agy.exe`、`$HOME/.local/bin/agy*`、`%APPDATA%/npm/agy.cmd`
    - `workbuddy`：`%LOCALAPPDATA%/codebuddy/bin/codebuddy.exe`、`$HOME/.local/bin/codebuddy*`、`%APPDATA%/npm/codebuddy.cmd`、`$HOME/.workbuddy/binaries/node/versions/*/codebuddy.cmd`、WorkBuddy 安装包内置 `resources/app.asar.unpacked/cli/bin/codebuddy*`
    - `claude`：`$HOME/.local/bin/claude*`、`%APPDATA%/npm/claude.cmd`
