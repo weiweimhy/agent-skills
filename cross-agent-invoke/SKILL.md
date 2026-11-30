@@ -15,14 +15,14 @@ description: Invoke another local CLI coding agent (Codex, Antigravity agy, Work
 
 ```powershell
 # 示例 1：默认只读模式，向 Codex 请求独立 diff 复核或第二意见
-pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
+pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target codex `
   -WorkingDir . `
   -Prompt "独立审查当前 git diff 中的边界条件、并发安全与回归风险，只报有代码证据的问题。" `
   -AsJson
 
 # 示例 2：调用 Antigravity (agy) 做方案分析（支持指定模型与推理深度）
-pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
+pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target antigravity `
   -Model pro `
   -Effort high `
@@ -30,19 +30,20 @@ pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -AsJson
 
 # 示例 3：调用 WorkBuddy (codebuddy) 执行分析或受控修改
-pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
+pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target workbuddy `
   -Mode read-only `
   -PromptFile "$env:TEMP/cross-agent-task-brief.md" `
   -OutputFile "$env:TEMP/cross-agent-wb-result.md"
 ```
 
+- 统一使用 `pwsh -NoProfile -File` 启动，避免本机 PowerShell Profile 在非交互终端打印 `PSReadLine` 等警告污染 `-AsJson` 输出；同时开启 `-StderrLog` 与 `-AsJson` 时，运行期实时进度会持续写入日志文件，stdout 仅在退出时一次性输出 JSON，属正常缓冲而非卡死。
 - 长任务描述优先用 `-PromptFile` 传入，避免多行文本与引号转义问题；临时派单/输出/日志文件一律放 `$env:TEMP` 或主控 Artifact 目录，禁止落在目标仓库工作树内（避免污染 `git status`）；调试新参数可加 `-DryRun` 预检。
 - 目标别名：`codex` / `codex-cli`、`antigravity` / `agy`、`workbuddy` / `codebuddy` / `cbc`、`claude` / `claude-code`。
 - **按需排查本机可用 Agent**（无需每次调用前预跑，仅在不确定安装状态或报错找不到 CLI 时使用）：
 
   ```powershell
-  pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" -ListAgents -CheckVersion -AsJson
+  pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" -ListAgents -CheckVersion -AsJson
   ```
 
 - 自定义安装目录可通过环境变量覆盖：`CROSS_AGENT_CODEX_BIN`、`CROSS_AGENT_ANTIGRAVITY_BIN`、`CROSS_AGENT_WORKBUDDY_BIN`、`CROSS_AGENT_CLAUDE_BIN`。

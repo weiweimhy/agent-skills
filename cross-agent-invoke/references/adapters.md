@@ -69,6 +69,9 @@ PowerShell 设置持久化环境变量示例（用户级）：
   - 某些宿主默认终端沙箱会阻断访问 `~/.codex`、`~/.gemini` 或网络请求。此时需向用户请求放开该条命令的沙箱/审批，不得绕过权限边界。
 - **网络请求超时 / `Reconnecting...`（常见于直连受限环境调用 Codex / Claude）**：
   - 子进程会继承当前 Shell 的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`。长任务建议传 `-StderrLog "$env:TEMP/<task>.stderr.log"` 实时观察进度与重连报错；脚本默认 `-TimeoutSeconds 3600`（最高可调至 `7200`），如遇 `request timed out` 优先检查代理环境变量与 `Stderr`。
+- **PowerShell Profile 报错混入输出 / 运行期面板看似空白**：
+  - 若任务面板顶部出现 `Set-PSReadLineOption` 等 `Microsoft.PowerShell_profile.ps1` 非交互终端警告，使用 `pwsh -NoProfile -File` 调用本脚本，并在本机 PowerShell Profile 中将交互式主题/PSReadLine 配置包在 `if ([Environment]::UserInteractive -and -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected) { ... }` 内，避免污染 `-AsJson` 输出。
+  - 同时传 `-StderrLog` 与 `-AsJson` 时，目标 Agent 的实时进度会持续写入 `-StderrLog` 文件，stdout 仅在任务结束时一次性打印 JSON；运行期间直接查看 `-StderrLog` 判断是否正常推进。
 - **中文乱码或长 Prompt 截断**：
   - 始终通过 `Invoke-CrossAgent.ps1`（内部使用 UTF-8 进程流）并配合 `-PromptFile` / `-OutputFile` 传递大段中文文本。
 

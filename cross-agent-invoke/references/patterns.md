@@ -7,7 +7,7 @@
 适用场景：主 Agent 完成实现或复杂改动后，由另一模型独立审查当前 diff，寻找盲区、边界漏洞或兼容性回归。
 
 ```powershell
-pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
+pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target codex `
   -Mode read-only `
   -WorkingDir . `
@@ -33,7 +33,7 @@ pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
 
 ```powershell
 git worktree add ../wt-subtask -b feat/subtask-agent
-pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
+pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target codex `
   -Mode workspace-write `
   -WorkingDir ../wt-subtask `
@@ -67,7 +67,7 @@ pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
 ### 2. 模型、超时、监控与优雅降级
 - **模型配置**：默认不传 `-Model`/`-Effort`，直接沿用 `~/.codex/config.toml` 配置，避免硬编码模型名漂移。
 - **超时上限**：脚本默认 `-TimeoutSeconds 3600`（1 小时，最高可调至 `7200`）以覆盖大型任务；轻量 `read-only` 审查可按需显式收窄（如 `-TimeoutSeconds 900`）。
-- **实时后台监控**：大任务务必配合 `-StderrLog "$env:TEMP/<task>.stderr.log"` 后台运行，并设置周期超时提醒；需要排查进度或怀疑网络/认证卡死时直接读取该日志文件（避免仅看 stdout 看到空白误判），确认挂死后及时终止。
+- **实时后台监控**：统一用 `pwsh -NoProfile -File` 启动避免本机 Profile 警告污染 `-AsJson`；大任务务必配合 `-StderrLog "$env:TEMP/<task>.stderr.log"` 后台运行，并设置周期超时提醒。`-AsJson` 仅在进程结束时输出最终 JSON，运行期排查进度或怀疑网络/认证卡死时直接读取 `-StderrLog`（避免因 stdout 缓冲空白误判卡死），确认挂死后及时终止。
 - **故障降级**：若 Codex 出现未登录、网络失败、额度耗尽或超时，主控如实记录原因并直接接手闭环，不反复空转重试。
 
 ### 3. 防“束手束脚”与防“晦涩长文”的 `-PromptFile` 模板
@@ -132,7 +132,7 @@ pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
 ### 3. 推荐命令示例
 
 ```powershell
-pwsh "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
+pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target antigravity `
   -Mode read-only `
   -WorkingDir . `

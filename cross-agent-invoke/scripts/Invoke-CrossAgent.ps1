@@ -737,6 +737,13 @@ if (-not [string]::IsNullOrWhiteSpace($OutputFile)) {
     Set-Content -LiteralPath $OutputFile -Value $finalOutput -Encoding utf8NoBOM
 }
 
+$stderrTrimmed = $stderrText.Trim()
+$stderrTruncated = $false
+if (-not [string]::IsNullOrWhiteSpace($StderrLog) -and $stderrTrimmed.Length -gt 8192) {
+    $stderrTruncated = $true
+    $stderrTrimmed = "[truncated: full stderr saved to $StderrLog]`n" + $stderrTrimmed.Substring($stderrTrimmed.Length - 4096)
+}
+
 $result = [PSCustomObject]@{
     Target          = $canonicalTarget
     Caller          = $callerHost
@@ -751,8 +758,9 @@ $result = [PSCustomObject]@{
     DurationSeconds = [Math]::Round($stopwatch.Elapsed.TotalSeconds, 2)
     OutputFile      = if ([string]::IsNullOrWhiteSpace($OutputFile)) { $null } else { $OutputFile }
     StderrLog       = if ([string]::IsNullOrWhiteSpace($StderrLog)) { $null } else { $StderrLog }
+    StderrTruncated = $stderrTruncated
     Output          = $finalOutput
-    Stderr          = $stderrText.Trim()
+    Stderr          = $stderrTrimmed
 }
 
 if ($AsJson) {
