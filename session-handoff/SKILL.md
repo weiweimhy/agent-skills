@@ -1,13 +1,17 @@
 ---
 name: session-handoff
-description: Produce or verify a structured cross-session and cross-host (Codex / Antigravity) handoff record backed by real Git workspace facts. Use when pausing a multi-step task, switching agents/hosts, or resuming an in-progress workspace.
+description: Produce or verify structured cross-session/cross-host handoffs: Git-backed code workspace records (Mode A) or milestone spec handoffs for visual, research, and design tasks (Mode B). Use when pausing, switching windows/hosts, or sealing a milestone.
 ---
 
 # 跨会话与跨宿主交接
 
-用于长任务暂停、切新窗口或在 Codex 与 Antigravity 之间切换接手时，生成或核对一份**基于真实工作区事实**的交接记录，避免接手方误判已完成的改动、远端推送状态或未验证缺口。
+用于长任务暂停、切新窗口或在 Codex 与 Antigravity 之间切换接手时，按任务类型输出可核对的交接文档，避免接手方误判状态或偏离既有定稿。
 
-## 生成交接记录（交出方）
+## 模式 A：代码仓交接（Git Snapshot）
+
+适用于代码开发任务中途暂停、切窗或切宿主，避免接手方误判已完成改动、远端推送状态或未验证缺口。
+
+### 生成交接记录（交出方）
 
 1. 先运行内置只读脚本采集仓库真实快照，不凭记忆手写提交哈希、分支或改动列表：
 
@@ -22,8 +26,20 @@ description: Produce or verify a structured cross-session and cross-host (Codex 
    - **关键决策与已知风险**：已确认的约束、尚未解决的阻塞或需要用户拍板的选项。
    - **下一步起点**：接手方第一条应执行的核对或开发动作。
 
-## 接手核对（接手方）
+### 接手核对（接手方）
 
 1. 收到交接记录后，先在当前工作区运行一次 `Get-HandoffSnapshot.ps1`，核对分支、HEAD、脏文件与交接记录是否一致。
 2. 若任务涉及推送、打标签或发布，先用远端状态（`Upstream` / `git fetch` 或远端查询）核对哪些动作已真实生效，再继续执行，避免重复推送或覆盖远端状态。
 3. 发现工作区与交接记录存在未解释的额外修改时，先向用户说明差异，不静默清理或覆写。
+
+## 模式 B：阶段定稿交接（Spec Handoff）
+
+适用于视觉生图、选品、调研、方案设计等非代码长任务刚完成阶段验收定稿、准备开新会话推进下一批（或用户回复 `封板`），也可作为代码交接的规范补充。目标是将冗长历史提纯为 2k～3k Token 的单一事实源，剥离已否决废案，避免新窗跑偏。
+
+1. 将**最终拍板**内容沉淀到项目文档（默认 `docs/` 下简洁中文命名；已有定稿文档则原地更新），仅保留四段：
+   - **最终锁定标准**：画风、构图、风格口径、质量阈值或核心方案定案。
+   - **已验收标杆锚点**：已验收样图、样稿或模板的准确路径（优先相对路径），以及跑通的有效 Prompt / 参数模板。
+   - **硬性避坑红线（负向约束）**：多轮返工才敲定的细节修正与明确禁止项。
+   - **进度与剩余清单**：已完成项与待执行项的差异化要点表。
+2. 落盘后在回复末尾附 **3 行以内的新窗开场词**：指引新会话先读定稿文档与标杆锚点、严格遵守避坑红线继续下一批，并提醒非核心/检索/生图子 Agent 指定 `flash`。
+3. 后续每完成 2～4 批新产出，直接追加最新标杆路径与勾选进度回同一份定稿文档，不重复堆叠历史对话。
