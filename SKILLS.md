@@ -18,6 +18,7 @@
 - `svg-craft` - 跨项目原生 SVG 制作与实渲验收工作流：提供三套语义主题、五大图表版式、24×24 工程图标库、交互分层与 SMIL `<animateMotion>` 动效规范，以及零依赖 XML/规范静态检查与无头 Edge/Chrome 高清实渲脚本。
 - `tech-deepdive-note-workflow` - 长周期深度原理/源码解析/逆向笔记全流程工作流：覆盖写作门禁、深色 SVG 动图防双重偏移规范、三路只读终审、自动化全库 QA 脚本及《Lua 源码解析》适配档案。
 - `agent-evals` - 对照任务路由、行为与验收成本，用独立证据评估智能体与技能收益。
+- `roadmap-runner` - 基于磁盘状态与每阶段独立 `agy` 进程的长周期 Roadmap 自动推进器，内置五道提交前门禁、故障分级重试与项目级 `.roadmap-runner.json` 配置。
 
 ## Project Setup & Personal Notes
 
