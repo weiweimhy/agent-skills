@@ -425,6 +425,12 @@ if (-not $resolvedAgent.Available) {
     throw "Target agent '$canonicalTarget' CLI not found (source: $($resolvedAgent.Source)). Install the CLI or set `$env:$($resolvedAgent.EnvVar) to its executable path."
 }
 
+$automationGuardrail = if ($env:ROADMAP_RUNNER_ACTIVE -eq "1") {
+    "`nAutomation pipeline active (ROADMAP_RUNNER_ACTIVE=1): Do NOT run git commit/push/reset/rebase or invoke roadmap-runner."
+} else {
+    ""
+}
+
 $effectivePrompt = if ($RawPrompt) {
     $promptText
 } else {
@@ -432,7 +438,7 @@ $effectivePrompt = if ($RawPrompt) {
 [Cross-Agent Delegation Guardrail]
 Caller: $callerHost | Chain: $nextChain | Mode: $Mode
 You are invoked as a delegated worker. Complete this task directly in the current workspace.
-Do NOT invoke external agents or cross-agent-invoke recursively.
+Do NOT invoke external agents or cross-agent-invoke recursively.$automationGuardrail
 Return concrete evidence (file paths, line numbers, command results, or explicit unknowns).
 
 $promptText
@@ -506,7 +512,6 @@ switch ($canonicalTarget) {
     }
     "antigravity" {
         $agyMode = if ($Mode -eq "workspace-write") { "accept-edits" } else { "plan" }
-        $argList.Add("--print")
         $argList.Add("--mode")
         $argList.Add($agyMode)
         if ($Mode -eq "read-only") {
@@ -516,6 +521,7 @@ switch ($canonicalTarget) {
         $argList.Add($OutputFormat)
         $argList.Add("--print-timeout")
         $argList.Add("${TimeoutSeconds}s")
+        # Always disable slash command expansion in headless --print mode so --mode plan does not inject interactive /plan artifact/approval workflows.
         $argList.Add("--disable-slash-commands")
         if (-not [string]::IsNullOrWhiteSpace($Model)) {
             $argList.Add("--model")
@@ -530,7 +536,7 @@ switch ($canonicalTarget) {
             $argList.Add($SessionId)
         }
         foreach ($ea in $ExtraArgs) { $argList.Add($ea) }
-        $argList.Add($effectivePrompt)
+        $argList.Add("--print=$effectivePrompt")
         $useStdinPrompt = $false
     }
     "workbuddy" {
@@ -576,7 +582,7 @@ switch ($canonicalTarget) {
 }
 
 $displayArgs = @($argList | ForEach-Object {
-    if ($_ -eq $effectivePrompt -and $_.Length -gt 120) {
+    if (($_ -eq $effectivePrompt -or $_ -eq "--print=$effectivePrompt") -and $_.Length -gt 120) {
         $_.Substring(0, 120) + "...(truncated)"
     } else {
         $_
