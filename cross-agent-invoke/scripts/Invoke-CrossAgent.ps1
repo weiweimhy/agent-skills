@@ -100,6 +100,19 @@ function Resolve-AgentName {
 }
 
 function Get-CurrentCallerHost {
+    $nestedDepth = 0
+    if (-not [string]::IsNullOrWhiteSpace($env:CROSS_AGENT_DEPTH) -and
+        [int]::TryParse($env:CROSS_AGENT_DEPTH, [ref]$nestedDepth) -and
+        $nestedDepth -ge 1 -and
+        -not [string]::IsNullOrWhiteSpace($env:CROSS_AGENT_CHAIN)) {
+        $chainParts = @($env:CROSS_AGENT_CHAIN -split '->' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
+        if ($chainParts.Count -gt 0) {
+            $leaf = $chainParts[$chainParts.Count - 1]
+            if ($leaf -in @("codex", "antigravity", "workbuddy", "claude")) {
+                return $leaf
+            }
+        }
+    }
     if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_CONVERSATION_ID) -or
         -not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_AGENT)) {
         return "antigravity"

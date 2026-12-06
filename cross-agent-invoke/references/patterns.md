@@ -10,6 +10,7 @@
 pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target codex `
   -Mode read-only `
+  -Effort medium `
   -WorkingDir . `
   -Prompt "只读审查当前 git diff（运行 git diff 与 git status 核对），按严重程度列出真实存在的正确性、并发、安全或向后兼容问题，并给出文件与行号证据；无问题直接说明。" `
   -AsJson
@@ -34,11 +35,11 @@ pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
 ```powershell
 git worktree add ../wt-subtask -b feat/subtask-agent
 pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
-  -Target codex `
+  -Target antigravity `
   -Mode workspace-write `
   -WorkingDir ../wt-subtask `
-  -PromptFile "$env:TEMP/codex-subtask-spec.md" `
-  -StderrLog "$env:TEMP/codex-subtask.stderr.log" `
+  -PromptFile "$env:TEMP/agy-subtask-spec.md" `
+  -StderrLog "$env:TEMP/agy-subtask.stderr.log" `
   -AsJson
 ```
 
@@ -51,24 +52,22 @@ pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
 - 先在首轮调用时传 `-KeepSession -OutputFormat json` 获取返回的会话 ID。
 - 下一轮传 `-SessionId <id>` 复用目标 Agent 的既有会话，减少重复读仓库的 Token 消耗。
 
-## 模式 5：Antigravity 主控 → Codex 执行规范（均衡档）
+## 模式 5：Antigravity 主控 → Codex 执行规范（节流顾问档）
 
-当 Antigravity 作为主控指挥 Codex（如高推理档模型）干活时，遵循“**主控做决策与人话交付，Codex 做确定性重活与异构审计**”的分工：
+当 Antigravity（充裕配额主力）调用 Codex（Plus 配额节流）时，遵循“**Antigravity 全栈直推，Codex 仅做按需只读顾问**”的分工：
 
 ### 1. 任务黑白名单与路由分界
-- **强制/优先委派 Codex**：
-  1. **只读复核（上限 2 轮）**：在真实代码仓库主会话中，用户要求 review/审查代码，或完成**跨文件、高风险或核心可执行源码、配置、测试、脚本或独立机读 Schema** 的实质性改动准备收尾/提交前，执行 `read-only` 独立盲测 diff 复核（边界条件、并发竞态、资源泄漏、安全边界与向后兼容）。**纯 Markdown 设计/规划文档改动及单文件低风险小改默认豁免**（仅用户显式要求审查时跑 1 轮）。同一任务最多 **2 轮**（初审 1 轮 + 修复后定界复核 1 轮）：第 2 轮仅核验已修项与 P0/高危回归，禁止无边界扩散；第 2 轮仍有残余须**停止自动循环**并分级汇报由用户裁决（用户明确要求跳过时豁免）；
-  2. 契约清晰、可测试自证的独立非核心子模块、大批量单元测试、机械批量重构或静态报错清零（`workspace-write`）；
-  3. 两轮止损先归纳已验证事实后仍无定因的疑难 Bug，在请求用户决策前触发一次盲测 `read-only` 第二诊断（不注入主控既有猜测）。
-- **内置子 Agent vs Codex 分界**：小规模或需共享当前会话上下文的并行机械活走 Antigravity 内置子 Agent（按全局规范显式传 `Model="flash"`）；大批量、边界独立且可测试自证的重活派给 Codex。
-- **零触发（主控直接完成，不派 Codex）**：
-  - 需求澄清、架构设计、核心业务逻辑实现、面向人类阅读的文档/总结/图表、前端 UI/视觉验证、纯讨论或非代码仓库、单文件小修小补。
+- **仅在以下只读场景按需委派 Codex（`read-only`）**：
+  1. **只读复核（默认手动触发，上限 2 轮）**：仅在真实代码仓库交互主会话收到用户显式要求（`codex review` / `复核` / `交叉审查`）时执行独立盲测 diff 复核（边界条件、并发竞态、资源泄漏、安全边界与向后兼容）；高风险改动仅在收尾提醒中提示，**严禁完成改动后静默自动调用**。同一任务最多 **2 轮**（初审 1 轮 + 修复后定界复核 1 轮），纯 Markdown 文档默认豁免；
+  2. **第二诊断（仅交互主会话）**：两轮止损归纳已验证事实后仍无定因的疑难 Bug，在请求用户决策前触发一次盲测 `read-only` 独立诊断（不注入主控既有猜测；自动推进态直报 `blocked`）。
+- **零触发（Antigravity 主线程或原生子 Agent 直接完成，不外派 Codex）**：
+  - 常规开发、独立非核心子模块、大批量单元测试、机械批量重构、静态报错清零、架构设计、文档/图表、前端 UI/视觉验证与单文件小改。
 
 ### 2. 模型、超时、监控与优雅降级
-- **模型配置**：默认不传 `-Model`/`-Effort`，直接沿用 `~/.codex/config.toml` 配置，避免硬编码模型名漂移。
-- **超时上限**：脚本默认 `-TimeoutSeconds 3600`（1 小时，最高可调至 `7200`）以覆盖大型任务；轻量 `read-only` 审查可按需显式收窄（如 `-TimeoutSeconds 900`）。
-- **实时后台监控**：统一用 `pwsh -NoProfile -File` 启动避免本机 Profile 警告污染 `-AsJson`；大任务务必配合 `-StderrLog "$env:TEMP/<task>.stderr.log"` 后台运行，并设置周期超时提醒。`-AsJson` 仅在进程结束时输出最终 JSON，运行期排查进度或怀疑网络/认证卡死时直接读取 `-StderrLog`（避免因 stdout 缓冲空白误判卡死），确认挂死后及时终止。
-- **故障降级**：若 Codex 出现未登录、网络失败、额度耗尽或超时，主控如实记录原因并直接接手闭环，不反复空转重试。
+- **控额与档位**：显式传 `-Mode read-only -Effort medium`（避免沿用高耗档）；仅高危安全/协议复核按需切 `-Effort high`，默认不硬编码 `-Model`。
+- **超时上限**：只读复核/二诊建议收窄至 `-TimeoutSeconds 600`（最长不超过 `900`）。
+- **实时后台监控**：统一用 `pwsh -NoProfile -File` 启动避免本机 Profile 警告污染 `-AsJson`；长任务配合 `-StderrLog "$env:TEMP/<task>.stderr.log"` 后台运行。`-AsJson` 仅在进程结束时输出最终 JSON，运行期排查进度直接读取 `-StderrLog`，确认挂死后及时终止。
+- **故障降级**：若 Codex 出现未登录、网络失败、额度耗尽或超时，主控如实记录原因并直接兜底闭环，不反复空转重试。
 
 ### 3. 防“束手束脚”与防“晦涩长文”的 `-PromptFile` 模板
 
@@ -112,26 +111,28 @@ pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
 
 > 进阶：若纯 Prompt 仍无法压住冗长输出，可通过 `-ExtraArgs @("--output-schema", "<绝对路径schema.json>")` 透传 Codex 原生 JSON Schema 强约束最终返回结构；启用时 Schema 文件必须使用 `$env:TEMP\...` **绝对路径**（避免跨 `-WorkingDir` 找不到），且必须将上述 Markdown 输出格式替换为与 Schema 匹配的 JSON 字段要求，勿混用。
 
-## 模式 6：Codex 主控 → Antigravity 执行规范（均衡档）
+## 模式 6：Codex 主控 → Antigravity 执行规范（卸载重活档）
 
-当 Codex 桌面版/CLI 作为主控调用 `antigravity` (`agy`) 时，采用与模式 5 互补的不对称分工（**Codex 主写代码与验证，Antigravity 主补可读文档、方案权衡与异构复核**），且**仅在主会话触发**（被外部委派为 worker 或存在 `CROSS_AGENT_DEPTH` 时严禁反向触发）。
+当 Codex 桌面版/CLI 作为顶层主控调用 `antigravity` (`agy`) 时，优先把高耗时、长上下文或大批量重活卸载给 Antigravity 以节省 Codex Plus 配额，且**仅在顶层主会话触发**（被外部委派为 worker 或存在 `CROSS_AGENT_DEPTH` 时严禁反向触发）。
 
 ### 1. 任务黑白名单
 - **优先委派 Antigravity**：
-  1. 面向人类阅读的长文档、设计说明、变更总结、排查报告的起草或可读性改写（默认 `read-only` 出稿在对话中交付；仅原任务明确要求生成文件时，由 Codex 核验写入或仅限定文档文件路径 `workspace-write`）；
-  2. 模糊需求的多方案架构权衡对比，或实质性改动后的 `read-only` 异构 diff 复核；
-  3. 两轮止损归纳事实后仍无定因的盲测 `read-only` 第二诊断（不注入 Codex 既有猜测）。
+  1. **独立重活与大范围盘点**：契约清晰的独立子模块实现、大批量单元测试、机械重构（`workspace-write`，套用上方写任务模板并限定可写路径与必跑验证命令），或跨模块大范围只读盘点（`read-only`）；
+  2. **长文起草与润色**：面向人类阅读的长文档、设计说明、变更总结、排查报告（默认 `read-only` 在对话中交付；仅原任务明确要求生成文件时限定文档路径 `workspace-write`）；
+  3. **方案权衡与只读复核（仅交互主会话）**：模糊需求的多方案架构权衡；代码/配置只读 diff 复核默认手动触发（`antigravity review` / `复核`）；
+  4. **第二诊断（仅交互主会话）**：两轮止损归纳事实后仍无定因的盲测 `read-only` 独立诊断（不注入 Codex 既有猜测）。
 - **零触发（Codex 直接完成，不派 Antigravity）**：
-  - 常规代码编写、单元测试、机械重构、简单单文件修改、已有明确答案的小问答。
+  - 日常轻量改动、聚焦小排障、简单单文件修改与已有明确答案的小问答。
 
 ### 2. 调用要点与防坑
-- **Prompt 精炼传路径**：`agy` 通过位置参数接收 Prompt（受 Windows 命令行长度限制），`-PromptFile` 只写清晰目标、约束和**相关文件路径/命令提示**，让 `agy` 自行读取仓库文件，不要把大段 diff 或整文件内容硬粘贴进 Prompt。
-- **模型与超时**：默认沿用本机 `agy` 配置，需要深度评审或长文写作时可按需传 `-Model pro -Effort high`；脚本默认 `-TimeoutSeconds 3600`（轻量评审可显式收窄如 `-TimeoutSeconds 900`），长任务配合 `-StderrLog "$env:TEMP/<task>.stderr.log"`。
+- **Prompt 精炼传路径**：`agy` 通过命令行参数接收 Prompt（受 Windows 命令行长度限制），`-PromptFile` 只写清晰目标、约束和**相关文件路径/命令提示**，让 `agy` 自行读取仓库文件，不要把大段 diff 或整文件内容硬粘贴进 Prompt。
+- **模型与超时**：默认不传 `-Model`（沿用本机 `agy` 默认主力），仅在需要显式切换时按 `agy models` 实测有效 ID 指定（如深度任务 `-Effort high`）；脚本默认 `-TimeoutSeconds 3600`（轻量评审可显式收窄如 `-TimeoutSeconds 900`），长任务配合 `-StderrLog "$env:TEMP/<task>.stderr.log"`。
 - **沙箱审批与降级**：Codex 桌面版终端沙箱可能拦截 `agy` 访问 `~/.gemini` 或网络；需放行时按提示审批，若认证/网络/超时失败直接记录原因并由 Codex 兜底完成。
 
 ### 3. 推荐命令示例
 
 ```powershell
+# 只读盘点 / 长文 / 复核
 pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target antigravity `
   -Mode read-only `
@@ -139,6 +140,16 @@ pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -PromptFile "$env:TEMP/agy-doc-or-review.md" `
   -OutputFile "$env:TEMP/agy-result.md" `
   -StderrLog "$env:TEMP/agy-task.stderr.log" `
+  -AsJson
+
+# 卸载独立写重活（串行单写或传显式 worktree）
+pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
+  -Target antigravity `
+  -Mode workspace-write `
+  -Effort high `
+  -WorkingDir . `
+  -PromptFile "$env:TEMP/agy-write-spec.md" `
+  -StderrLog "$env:TEMP/agy-write.stderr.log" `
   -AsJson
 ```
 

@@ -14,17 +14,18 @@ description: Invoke another local CLI coding agent (Codex, Antigravity agy, Work
 直接运行 `Invoke-CrossAgent.ps1`，脚本内部自动解析目标 CLI（含环境变量覆盖、`PATH` 与常见安装目录），默认采用 **`read-only`（只读/Plan 沙箱）**：
 
 ```powershell
-# 示例 1：默认只读模式，向 Codex 请求独立 diff 复核或第二意见
+# 示例 1：默认只读模式，向 Codex 请求独立 diff 复核或第二意见（Plus 节流默认 medium）
 pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target codex `
+  -Mode read-only `
+  -Effort medium `
   -WorkingDir . `
   -Prompt "独立审查当前 git diff 中的边界条件、并发安全与回归风险，只报有代码证据的问题。" `
   -AsJson
 
-# 示例 2：调用 Antigravity (agy) 做方案分析（支持指定模型与推理深度）
+# 示例 2：调用 Antigravity (agy) 做方案分析或卸载重活（默认沿用本机主力模型，可按 agy models 指定）
 pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
   -Target antigravity `
-  -Model pro `
   -Effort high `
   -Prompt "对比当前模块两种重构方案的依赖影响与测试成本。" `
   -AsJson
