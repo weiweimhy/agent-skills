@@ -6,7 +6,7 @@
 
 ## Core Workflow & Verification
 
-- `code-review` - 跨语言代码审查唯一入口，按需加载 Go、Python、TypeScript、安全边界与有状态变更/迁移专项参考。
+- `code-review` - 跨语言全栈代码审查唯一入口（覆盖 Diff 审查、全仓架构体检与方案评审），提供六大通用雷达与按需加载的 Go、Python、TypeScript/Web、Unity+Lua、Android、C/Native、安全及数据并发透镜。
 - `git-workflow` - diff 总结、提交拆分、中文 Conventional Commit 信息与授权边界。
 - `release` - 版本约定、Release Notes、标签、制品与消费者侧验证（含 Node.js 包/CLI 兼容参考）及回退说明。
 - `frontend-verify` - 前端改动后的真实浏览器端到端验收闭环（真实交互、Console/Network、刷新回读与视口检查）。
