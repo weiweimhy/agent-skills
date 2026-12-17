@@ -1,58 +1,47 @@
 ---
 name: tech-deepdive-note-workflow
-description: End-to-end workflow for writing, refactoring, and multi-track auditing deep technical principle note series (such as OS internals, reverse engineering, or runtime source analysis) with dark-mode animated SVGs and automated QA checks. Use when planning, authoring, reviewing, or finalizing a multi-lesson technical note repository, or adapting the workflow for a new series like Lua source code analysis.
+description: Verification-focused audit workflow and deterministic repository-wide QA for multi-lesson deep technical principle, reverse engineering, or runtime source-analysis note series. Enforces empirical proof boundaries, anti-pseudo-closure audits, stop-loss freeze gates, and bulk Markdown/anchor/privacy/artifact/SVG-DOM QA while delegating single-SVG authoring to svg-craft.
 ---
 
 # Tech Deepdive Note Workflow
 
-用于长周期深度原理/源码解析/逆向工程系列笔记的**写作规范、分阶段 Review、自动化工程体检与封版判定**工作流，同时支持单会话顺序审查与 `/swarm` 三路只读并行总审阅。
+用于多课深度原理、逆向工程与运行时源码解析系列笔记的**实证审阅、反“伪闭环”门禁、全库自动化工程 QA 与封版停笔判定**。本技能聚焦于**防止把未经验证的技术教程包装成已验证教材**，不重复定义通用写作套路、单图 SVG 设计系统（统一以全局 `svg-craft` 为唯一权威）或单一专栏的私有行号台账。
 
-## 核心护栏
+## 1. 何时触发
 
-- **严禁写偏与触碰隔离区**：写任何文件前锁定唯一目标笔记库路径与历史只读隔离区（例如旧稿备份）；所有本地临时编译、复跑验证一律在 `$env:TEMP` 新建子目录完成并在汇报前彻底删除。
-- **严守实测边界**：先盘点本机“可用工具与版本”vs“缺失工具”；严禁脑补或伪造缺失工具的输出；未亲手实拍截图的 GUI 步骤必须显式注明。
-- **反“伪闭环”底线**：严禁写硬编码耦合样本特定编译器字节序列的脚本、未真机运行却当作实操的跨工具脚本，或标题越级但核心逻辑缺失的“玩具闭环”。
+- **触发**：审阅、重构或封版**多篇成体系且附带真实代码/实验/图解**的深度技术专栏（如操作系统内核、逆向工程、编译器/虚拟机源码、图形与渲染原理），或对其执行全目录工程 QA。
+- **不触发**：普通单篇读书笔记、不含实验代码的纯观点文章（走知识库常规规范即可）；单张原生 SVG 设计、配色与无头浏览器 PNG 实渲验收（直接走全局 `svg-craft`）。
 
-## 四阶段工作流
+## 2. 实证与反“伪闭环”核心底线
 
-### 1. 立项侦察与目录规划
+1. **严守写入边界与实验隔离**：先锁定唯一目标笔记目录与只读历史隔离区；所有临时复编、复跑验证一律在系统临时目录（如 `$env:TEMP`）独立子目录完成，汇报前删净并确认实验源码目录零构建产物残留。
+2. **严守工具链实测边界**：先盘点本机可用工具与精确版本号（及锁定源码/样本校验和）；缺失工具严禁脑补或伪造输出；未亲手实拍截图的 GUI 调试步骤必须显式注明边界。
+3. **拒绝四类“伪闭环”**：严禁标题越级而核心缺代码、脚本靠 `bytes.find()` 硬编码耦合样本特定机器码、用玩具签名补丁冒充通用能力，或将未在真实运行时执行过的脚本写成实操实战；源码/运行时解析额外遵守“禁纯上层输出冒充底层状态、区分语言语义/公开 API/私有实现三层边界、禁篡改内部状态造假现场”（详见 [审阅清单与封版准则](references/review-checklist-and-rubric.md)）。
+4. **单章高信号核对点**：跨课触及同一机制时明确“同题异角”视角并互链；交互调试写清“停在哪 → 动作前看什么 → 动作后哪值变了 → 回答什么问题”；攻防/优化/内部状态专题须补齐正常场景防误判边界；单张技术图解遵守 `svg-craft` 的静态首帧完整、相对 `<animateMotion>` 与实渲看图闭环。
 
-1. **工具链与版本锚定**：在本机实测编译器、调试器、解析工具及源码版本（记录精确版本号、发布校验和或文件行号），划分可实测主线与仅作参考的边界。
-2. **认知斜坡设计**：按“可触摸静态底座 → 启动/运行链 → 工具分诊图（一案多刀法）→ 80/20 高频原语 → 跨层方法与专题深水区”组织章节；小模块（3–4 篇）可顺延重命名并全库扫旧链，大模块（8+ 篇）不动物理文件名而在总路线与模块 `README.md` 导航层重组。
+## 3. 全库自动化只读 QA 脚本
 
-### 2. 单章写作与 SVG 制图门禁（7 条）
-
-每新增或重构一章，按以下 7 条自检，详细标准见 [Review 检查表与判定准则](references/review-checklist-and-rubric.md)：
-
-1. **钩子检验**：开篇反直觉破冰、中段预期落空反转、章末留真悬念；禁止开篇甩大段字段表或机械八股。
-2. **同题异角防重**：相邻章节遇到同一机制时显式切换视角与观察层次，并用旧课靶标互链呼应。
-3. **实测红利与隔离**：用真实编译器折叠/异常行为反哺教学；`$env:TEMP` 独立复编复跑，实验源码目录零构建残留。
-4. **深色 SVG 动图规范**：复杂布局/映射/状态演化优先配自制深色 SVG 动图，遵守 [深色 SVG 动图规范卡](references/svg-dark-theme-spec.md)（静态帧完整 + W3C `<animateMotion>` 写法 A/B 防双重偏移）；单图设计、静态质检与本地 PNG 实渲看图可配合全局 `svg-craft` 技能，全库批量巡检由下方 QA 脚本执行。
-5. **交互四要素与 GUI 声明**：写清“停在哪里 → 动作前看什么 → 动作后哪值变了 → 回答什么问题”，未实拍 GUI 显式注明。
-6. **正常场景防误判边界**：攻防、异常或优化/源码状态专题必须写清正常程序/合法编译器也会出现的相似表现及静态线索 vs 动态现场边界。
-7. **元数据与 0 断链**：标准 Frontmatter（含 `title == # H1`）与全库相对链接/锚点 0 断链。
-
-### 3. 自动化只读 QA 脚本
-
-全库改动或审阅收尾前，运行内置 PowerShell 7 只读体检脚本（默认只读扫描，不修改任何文件）：
+全目录审阅或封版收尾前，运行内置 PowerShell 7 只读体检脚本。**正式门禁验收必须显式传入 `-FailOnError`**（确保发现任意 Error 时以非零退出码阻断）：
 
 ```powershell
-pwsh "<skill-dir>/scripts/Invoke-DeepdiveNoteQA.ps1" -Root "<NOTES_ROOT>" `
-  -ExcludeDirRegex '\\(archive|legacy)\\' `
-  -ForbiddenTerms @('OLD_TERM') `
-  -AllowedArtifactPaths @('module/sample.exe')
+pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-DeepdiveNoteQA.ps1" `
+  -Root "<NOTES_SERIES_ROOT>" `
+  -ExcludeDirRegex '\\(archive|legacy|docs)\\' `
+  -ForbiddenTerms @('DEPRECATED_TERM') `
+  -AllowedArtifactPaths @('module/sample.exe') `
+  -FailOnError
 ```
 
-脚本按 `[xml]` DOM 校验全部 `.svg` 与 `<animateMotion>` 锚点/双重偏移、扫描全库 `.md` 相对链接与 `#anchor` 断链、核对 Frontmatter 与 `# H1`、检查禁用词/隐私路径泄露以及实验目录编译产物残留。
+### 覆盖范围与边界声明
 
-### 4. 终极三路只读总审阅与封版判定
+- **独有核心检查**：跨文件 `#anchor` 标题锚点校验、含代码围栏在内的个人绝对路径隐私扫描（报告自动脱敏用户名）、可配置跨版本/旧术语 `-ForbiddenTerms` 扫描、实验目录编译产物与 `__pycache__` 残留白名单治理、可选 `-CheckDisasmAtnt` 汇编语法一致性提示，以及全库 SVG `[xml]` DOM 与 `<animateMotion>` 批量巡检。
+- **元数据与排除规则**：默认对 `*-lab/README.md` 豁免 Frontmatter 检查（仍检查其链接、锚点与隐私路径，可通过 `-SkipFrontMatterPathRegex` 自定义）；仓库内部规划文档（如 `docs/`）请用 `-ExcludeDirRegex` 显式区分，不与公开正文混用同一发布口径。
+- **不替代的下游工具**：本脚本不替代知识库专属分类/标签白名单检查（如库内 `Test-TibishuMetadata.ps1` / `Test-TibishuLinks.ps1`），也不替代 `svg-craft` 的单图视觉实渲验收；历史隔离区零变动需结合 `git status` 或前后目录快照核对。
 
-全系列主体完成后，发起**三路只读终审**（单会话按序推进，或在宿主支持 `/swarm` 时并行派发 3 个只读审阅员），具体 Prompt 模板、**Blocker / Major / Minor** 分级口径与**“最佳封版点”停笔判定表**见 [Review 检查表与判定准则](references/review-checklist-and-rubric.md)：
+## 4. 终审维度与封版判定
 
-1. **深度 / 能力树与伪闭环审计**：逐模块核查是否真正打穿，揪出玩具补丁、过拟合脚本或未实跑的跨工具脚本；判定是否达到教材“最佳封版点”。
-2. **跨章连贯 / 同题异角 / 术语一致性审计**：通查总路线、模块导航双向闭环、“同题异角”视角切割、语法术语与防误判边界。
-3. **真机复编复跑 + SVG 动静态双检 + 全库自动化 QA**：在 `$env:TEMP` 独立复编复跑代表性源码并清理，结合 `Invoke-DeepdiveNoteQA.ps1` 完成全库零漏网校验。
+全系列主体完成后，按 [审阅清单与封版准则](references/review-checklist-and-rubric.md) 对照三个只读审阅维度（不绑死特定并行编排形式）执行核验，并严格按 **Blocker / Major / Minor** 分级签发：
 
-## 领域即插即用档案
-
-- **《Lua 源码解析》系列专版适配档案**（工具链侦察、版本/行号锁定纪律、五大核心数据结构 SVG 动图范式、源码解析防伪闭环红线及 QA 脚本示范命令）：见 [Lua 源码解析适配档案](references/lua-source-profile.md)。
+1. **深度、能力树与伪闭环审计**：逐模块核查核心实验源码是否真打穿，套用“最佳封版点”停笔判定表防止 AI 沙盒边际收益归零后继续堆砌玩具实验。
+2. **跨章连贯、同题异角与术语一致性审计**：核查总路线、模块导览与正文双向闭环、版本口径、未实拍 GUI 与正常场景防误判边界。
+3. **真机复编复跑与全库 QA 复验**：在临时目录按原文命令独立复跑代表性源码并清理，结合 `Invoke-DeepdiveNoteQA.ps1 -FailOnError`（0 Error）与 `svg-craft` 抽检确认零阻断项后再封版。
