@@ -31,6 +31,14 @@
 - `unity-csharp` - Unity C# 生命周期、序列化与 Prefab/Scene 资产兼容性、热点性能与主线程边界。
 - `lua` - Lua 模块导出、table 语义、协程生命周期、热点与宿主语言桥接边界。
 
+## Android & Mobile
+
+- `agent-device` - 跨平台设备自动化 CLI 工作流（来源 `callstack/agent-device`，MIT）：基于无障碍树 `@refs` 与增量 diff 驱动 Android/iOS/HarmonyOS/TV/桌面应用，覆盖安装、点击、输入、滚动、截图取证与无障碍审计。
+- `android-emulator` - Android 模拟器专项验证与调试工作流（来源 `callstack/agent-device`，MIT）：通过 `agent-device` 启动应用、检查实时 UI、验证代码改动与收集失败证据。
+- `dogfood` - 移动端探索性 QA 与 Bug 巡检路由（来源 `callstack/agent-device`，MIT）：结合 `agent-device help dogfood`、`audit` 无障碍检查与截图取证系统排查运行态问题。
+- `testing-setup` - Android 官方测试体系分析与搭建指南（来源 `android/skills`，Apache-2.0）：覆盖单测、Robolectric、Compose UI 测试、截图测试与 E2E 策略及官方参考文档。
+- `android-cli` - Android 官方 `android` CLI 使用指南（来源 `android/skills`，Apache-2.0）：覆盖 SDK 管理、AVD、APK 运行与分析、`layout`/`screen`/`input` 设备交互、Journey 测试、Compose Preview 渲染与官方文档检索（完整命令拆至 `references/commands.md`）。
+
 ## Not Included By Default
 
 - `debugging`、`api-design`、`containers`、`nginx`、`observability`、`ci-cd`、`test-engineering`、`experiment`：前沿强模型已内化相关通用工程常识，作为常驻全局技能反而增加路由噪音与汇报仪式；具体项目约定写入各仓库 `AGENTS.md`。
