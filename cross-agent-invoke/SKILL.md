@@ -51,12 +51,17 @@ pwsh -NoProfile -File "<skill-dir>/scripts/Invoke-CrossAgent.ps1" `
 
 ## 2. 安全护栏与防并发冲突
 
-1. **防递归与防回环（强制开启）**：
-   - 自动维护 `CROSS_AGENT_DEPTH`（默认上限 `-MaxDepth 1`，禁止二级嵌套）与 `CROSS_AGENT_CHAIN`（拦截 `A -> B -> A` 环路），默认阻止同宿主自调用（除非显式传入 `-AllowSelf`）。
+1. **防递归、防回环与自动推进守卫（强制开启，fail-closed）**：
+   - 自动维护 `CROSS_AGENT_DEPTH`、`CROSS_AGENT_MAX_DEPTH`（默认上限 `-MaxDepth 1`，子进程不可提升上限或覆盖 `-AllowSelf`/`-AllowLoop`）与 `CROSS_AGENT_CHAIN`（拦截 `A -> B -> A` 环路），非数字/负数深度直接硬拒，默认阻止同宿主自调用（同时核对显式 `-Caller` 与环境变量检测到的真实宿主）。
+   - 当 `ROADMAP_RUNNER_ACTIVE=1` 时直接硬拒跨 Agent 编排调用，避免自动化流水线二次外派。
    - 除非传入 `-RawPrompt`，自动在 Prompt 顶部追加委派护栏，禁止被调用方再次触发跨 Agent 调用。
-2. **最小权限原则**：
+2. **最小权限与只读传递链**：
    - 诊断、代码审查、方案咨询、文档归纳保持默认 `-Mode read-only`；仅明确委派写代码时传 `-Mode workspace-write`。
-3. **写操作工作区隔离**：
+   - 脚本透传并强制校验 `CROSS_AGENT_MODE` 与 `CODEX_SANDBOX=read-only`：在只读上下文内硬拒 `-Mode workspace-write` 及 `-ExtraArgs` 中的沙箱覆写参数；`-Target codex` 在 `read-only` 模式（含默认）禁止与 `-SessionId` 混用，防止 `codex exec resume` 静默沿用写沙箱。
+3. **直启进程与环境白名单隔离**：
+   - 严禁通过 `cmd.exe /d /c` 传递命令行 Prompt/参数；对 `.cmd`/`.bat` 包装器仅解包底层 `.exe` 或 `node <entry.js>` 直启，无法解包时硬拒；`codex`/`antigravity`/`claude` 均走 UTF-8 `stdin` 传递 Prompt。
+   - 子进程环境按白名单过滤，仅保留 OS/代理/目标 CLI 必需变量与 `CROSS_AGENT_*` 治理变量，剥离无关厂商密钥与 Token。
+4. **写操作工作区隔离**：
    - 严禁多个写模式 Agent 并发修改同一工作目录中的重叠文件。
    - 串行单写（主控暂停写入）可在干净工作区/特性分支直接执行并由主控审 diff；需要并发写隔离时，优先由主控显式建独立 `git worktree` 并传给 `-WorkingDir`（避免 Codex 托管 `-Worktree` 路径不回传导致难合入），完成后再审查合入。
 

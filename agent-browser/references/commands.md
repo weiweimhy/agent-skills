@@ -85,16 +85,17 @@ agent-browser --session <id> set viewport 1440 900        # 桌面视口
 agent-browser --session <id> set viewport 390 844         # 移动端窄屏视口
 agent-browser --session <id> set media dark               # 模拟暗色模式（light 切回浅色）
 
-# 截图（输出到自定义子目录前需先确保目录存在，或省略路径写入系统临时目录；执行后必须用读图能力实际查看图片）
-New-Item -ItemType Directory -Force -Path ./tmp | Out-Null
-agent-browser --session <id> screenshot ./tmp/view.png                  # 干净视口截图（检查美观/布局）
-agent-browser --session <id> screenshot --full ./tmp/full.png           # 干净整页长图
-agent-browser --session <id> screenshot --annotate ./tmp/annotated.png  # 带 [N]->@eN 编号标注截图
-agent-browser --session <id> screenshot --if-changed ./tmp/view.png     # 页面未变化时跳过截图
+# 截图（输出到自定义子目录前需先确保系统临时目录存在，或省略路径写入默认临时目录；严禁污染仓库工作树；执行后必须分批读图且单轮 ≤ 4 张）
+$shotDir = Join-Path $env:TEMP "agent-browser/shots"
+New-Item -ItemType Directory -Force -Path $shotDir | Out-Null
+agent-browser --session <id> screenshot (Join-Path $shotDir "view.png")                  # 干净视口截图（检查美观/布局）
+agent-browser --session <id> screenshot --full (Join-Path $shotDir "full.png")           # 干净整页长图
+agent-browser --session <id> screenshot --annotate (Join-Path $shotDir "annotated.png")  # 带 [N]->@eN 编号标注截图
+agent-browser --session <id> screenshot --if-changed (Join-Path $shotDir "view.png")     # 页面未变化时跳过截图
 
 # 视觉与结构对比
-agent-browser --session <id> diff screenshot --baseline ./tmp/before.png --output ./tmp/diff.png
-agent-browser --session <id> diff screenshot --baseline ./tmp/before.png --output ./tmp/diff.png --full --threshold 0.1
+agent-browser --session <id> diff screenshot --baseline (Join-Path $shotDir "before.png") --output (Join-Path $shotDir "diff.png")
+agent-browser --session <id> diff screenshot --baseline (Join-Path $shotDir "before.png") --output (Join-Path $shotDir "diff.png") --full --threshold 0.1
 agent-browser --session <id> diff snapshot                              # 对比当前与上次快照变化
 
 # 前端排错与状态读取
@@ -109,11 +110,16 @@ agent-browser --session <id> vitals --json                # 采集 LCP/CLS/TTFB/
 ## 状态、认证、多标签与脚本执行
 
 ```powershell
-# 状态导出与加载（含 cookies、localStorage、sessionStorage；state save 不会自动创建父目录）
-New-Item -ItemType Directory -Force -Path ./tmp | Out-Null
-agent-browser --session <id> state save ./tmp/account.json
-agent-browser --session <id> state load ./tmp/account.json
-agent-browser --session <id> --state ./tmp/account.json open https://app.example.com/dashboard
+# 状态导出与加载（含明文 cookies/localStorage/sessionStorage；state save 不会自动创建父目录）
+# 安全红线：必须落盘系统临时目录或项目外隔离路径（严禁落盘仓库 ./tmp/），严禁提交 Git，
+# 且严禁 Agent 使用 read_file 或命令行打印其明文内容到上下文；任务结束后立即删除。
+$authDir = Join-Path $env:TEMP "agent-browser/auth"
+New-Item -ItemType Directory -Force -Path $authDir | Out-Null
+$stateFile = Join-Path $authDir "account.json"
+agent-browser --session <id> state save $stateFile
+agent-browser --session <id> state load $stateFile
+agent-browser --session <id> --state $stateFile open https://app.example.com/dashboard
+Remove-Item -Force $stateFile -ErrorAction SilentlyContinue
 
 # 自动持久化（按会话名自动恢复与保存）
 agent-browser --session <id> --restore open https://app.example.com/dashboard

@@ -7,17 +7,18 @@
 | 目标 (`-Target`) | 别名 | 底层 CLI | `read-only` 映射 | `workspace-write` 映射 | Prompt 传入方式 | 续聊 (`-SessionId`) |
 | --- | --- | --- | --- | --- | --- | --- |
 | `codex` | `codex-cli` | `codex` | `exec --sandbox read-only` | `exec --sandbox workspace-write` | `stdin` (`-`) + `-o <tmp>` | `exec resume <id> -` |
-| `antigravity` | `agy` | `agy` | `--print --mode plan --sandbox` | `--print --mode accept-edits` | 位置参数 + 关闭 stdin | `--conversation <id>` |
+| `antigravity` | `agy` | `agy` | `--mode plan --sandbox` | `--mode accept-edits` | UTF-8 `stdin` | `--conversation <id>` |
 | `workbuddy` | `codebuddy`, `cbc` | `codebuddy` / `cbc` | `-p <prompt> --permission-mode plan` | `-p <prompt> --permission-mode acceptEdits` | `-p` 参数 + 关闭 stdin | `--resume <id>` |
 | `claude` | `claude-code` | `claude` | `-p --permission-mode plan` | `-p --permission-mode acceptEdits` | `stdin` | `--resume <id>` |
 
 补充说明：
 
 - **Codex 非 Git 目录**：脚本自动检测 `-WorkingDir` 是否为 Git 仓库；若不是，自动追加 `--skip-git-repo-check`。
-- **Codex 续聊沙箱**：`codex exec resume` 不支持重设 `--sandbox` / `--cd`，续聊始终沿用原会话的沙箱模式与工作目录。
+- **Codex 续聊沙箱**：`codex exec resume` 不支持重设 `--sandbox` / `--cd`，续聊始终沿用原会话的沙箱模式与工作目录；因此 `read-only` 模式（含默认）已硬禁与 `-SessionId` 混用，避免静默沿用写沙箱。
 - **Codex 输出提取**：脚本自动附加 `-o <tempFile>` 并在 `-OutputFormat text` 时优先返回最后一条纯净消息，避免把中间工具日志混入主输出。
-- **Antigravity (`agy`)**：自动附加 `--disable-slash-commands` 与 `--print-timeout <TimeoutSeconds>s`，避免 Prompt 内斜杠被误展开或超时挂起。
-- **扩展自定义参数**：任意目标特有参数均可通过 `-ExtraArgs @("--flag", "value")` 透传。
+- **Antigravity (`agy`)**：通过 UTF-8 `stdin` 管道传递 Prompt（不走 `--print=<prompt>` 命令行参数），自动附加 `--disable-slash-commands` 与 `--print-timeout <TimeoutSeconds>s`，避免元字符/换行截断与斜杠误展开。
+- **直启防注入与环境隔离**：严禁通过 `cmd.exe /d /c` 启动目标 CLI，`.cmd`/`.bat` 仅在可解包为同目录 `.exe` 或 `node <entry.js>` 时直启；子进程按白名单继承系统/代理/目标必需环境变量，剥离无关 API Key/Token。
+- **扩展自定义参数**：任意目标特有参数均可通过 `-ExtraArgs @("--flag", "value")` 透传（`read-only` 模式下禁止传入 `--sandbox`/`--mode`/`--permission-mode`/`--dangerously-*` 等提权标志）。
 
 ## 2. 二进制发现优先级与环境变量覆盖
 

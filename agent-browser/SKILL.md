@@ -31,40 +31,42 @@ agent-browser --session task-1 click @e3
 ## 2. 多子 Agent 并发与多账号登录隔离
 
 1. **会话隔离**：每个子 Agent 分配唯一 `--session <id>` 并在每条命令中显式携带，确保 Cookie、Storage、Cache、标签页与 `@eN` 互不干扰。
-2. **登录与执行解耦**：不要让多个子 Agent 共享同一登录态或争抢同一个 `--profile` 目录锁。先确保输出目录存在，在独立认证会话完成各账号登录并导出状态文件：
+2. **登录与执行解耦**：不要让多个子 Agent 共享同一登录态或争抢同一个 `--profile` 目录锁。先确保**系统临时目录或项目外隔离目录**存在（严禁默认落盘仓库 `./tmp/`），在独立认证会话完成各账号登录并导出状态文件：
 
    ```powershell
-   New-Item -ItemType Directory -Force -Path ./tmp | Out-Null
+   $authDir = Join-Path $env:TEMP "agent-browser/auth"
+   New-Item -ItemType Directory -Force -Path $authDir | Out-Null
    agent-browser --session auth-a open https://app.example.com/login
    # 完成账号 A 登录并等待跳转后导出状态
-   agent-browser --session auth-a state save ./tmp/account-a.json
+   agent-browser --session auth-a state save (Join-Path $authDir "account-a.json")
    agent-browser --session auth-a close
    ```
 
 3. **按账号分发状态**：各子 Agent 在各自独立 `--session` 中加载对应账号状态文件，再访问目标页面：
 
    ```powershell
+   $stateA = Join-Path $env:TEMP "agent-browser/auth/account-a.json"
    agent-browser --session worker-a open about:blank
-   agent-browser --session worker-a state load ./tmp/account-a.json
+   agent-browser --session worker-a state load $stateA
    agent-browser --session worker-a open https://app.example.com/dashboard
    ```
 
-   也可用启动参数一次性加载：`agent-browser --session worker-a --state ./tmp/account-a.json open https://app.example.com/dashboard`。状态文件包含明文凭据，严禁提交到版本库，任务结束后及时删除。
+   也可用启动参数一次性加载：`agent-browser --session worker-a --state $stateA open https://app.example.com/dashboard`。状态文件包含明文 Cookie/Token 凭据：**严禁落盘仓库目录、严禁提交到版本库、严禁 Agent 使用 `read_file` 或命令行打印其内容到上下文**，任务结束后立即删除。
 4. **强制关闭与防泄漏**：任务完成或发生异常退出时，必须执行 `agent-browser --session <id> close` 释放对应浏览器及守护进程；必要时用 `agent-browser session list` 确认无遗留会话。
 
 ## 3. 前端页面视觉验收
 
-按验收目标区分截图模式，并可先用 `set viewport <w> <h>` 与 `set media dark` 覆盖多视口及暗色主题（`screenshot` 与 `diff screenshot --output` 不会自动创建父目录；指定自定义路径前需先建目录，或省略截图路径由 CLI 写入系统临时目录）：
+按验收目标区分截图模式，并可先用 `set viewport <w> <h>` 与 `set media dark` 覆盖多视口及暗色主题（`screenshot` 与 `diff screenshot --output` 不会自动创建父目录；自定义输出路径优先放系统临时目录 `$env:TEMP\agent-browser\shots` 并先建目录，或省略路径由 CLI 写入系统临时目录）：
 
 - **审美与布局检查**：检查视觉层次、对齐、留白、遮挡、截断与对比度时，使用干净截图：
-  - `agent-browser --session ui-check screenshot ./tmp/view.png`
-  - `agent-browser --session ui-check screenshot --full ./tmp/full.png`
+  - `agent-browser --session ui-check screenshot "$env:TEMP\agent-browser\shots\view.png"`
+  - `agent-browser --session ui-check screenshot --full "$env:TEMP\agent-browser\shots\full.png"`
 - **元素定位与问题标注**：需要将视觉缺陷精确对应到页面元素及 `@eN` 时，使用标注截图：
-  - `agent-browser --session ui-check screenshot --annotate ./tmp/annotated.png`
+  - `agent-browser --session ui-check screenshot --annotate "$env:TEMP\agent-browser\shots\annotated.png"`
 - **改版前后像素差异**：验证样式改动或视觉回归时，对比基线图：
-  - `agent-browser --session ui-check diff screenshot --baseline ./tmp/before.png --output ./tmp/diff.png`
+  - `agent-browser --session ui-check diff screenshot --baseline "$env:TEMP\agent-browser\shots\before.png" --output "$env:TEMP\agent-browser\shots\diff.png"`
 
-> **硬性约束**：执行任何 `screenshot` 或 `diff screenshot` 命令后，**必须使用当前宿主的读图/多模态能力实际打开并检查生成的图片文件**，依据真实画面描述视觉状态与缺陷；严禁仅凭命令退出码为 0 就宣称页面视觉正常。
+> **硬性约束**：执行任何 `screenshot` 或 `diff screenshot` 命令后，**必须使用当前宿主的读图/多模态能力实际打开并检查生成的图片文件**，依据真实画面描述视觉状态与缺陷；严禁仅凭命令退出码为 0 就宣称页面视觉正常。多视口/多主题验收集必须严格遵循**单轮读图 ≤ 4 张并先沉淀文字结论再进入下一批**的硬熔断规范。
 
 ## 安全边界与按需参考
 

@@ -28,6 +28,7 @@ param(
     [string]$Model,
 
     [Parameter(ParameterSetName = "Invoke")]
+    [ValidateSet("none", "minimal", "low", "medium", "high", "xhigh", "max")]
     [string]$Effort,
 
     [Parameter(ParameterSetName = "Invoke")]
@@ -192,11 +193,18 @@ function Find-AgentExecutable {
     }
 
     foreach ($cmdName in $pathCommands) {
-        $found = Get-Command -Name $cmdName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($found -and -not [string]::IsNullOrWhiteSpace($found.Source)) {
+        $foundList = @(Get-Command -Name $cmdName -All -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_.Source) })
+        if ($foundList.Count -gt 0) {
+            $preferred = $foundList |
+                Sort-Object {
+                    $itemExt = [System.IO.Path]::GetExtension($_.Source).ToLowerInvariant()
+                    if ($itemExt -in @(".cmd", ".bat")) { 1 } else { 0 }
+                } |
+                Select-Object -First 1
             return [PSCustomObject]@{
                 Available  = $true
-                Executable = $found.Source
+                Executable = $preferred.Source
                 Source     = "PATH:$cmdName"
                 EnvVar     = $envVarName
             }
@@ -271,6 +279,178 @@ function Find-AgentExecutable {
     }
 }
 
+function Resolve-DirectLaunchSpec {
+    param([Parameter(Mandatory)][string]$Executable)
+
+    $ext = [System.IO.Path]::GetExtension($Executable).ToLowerInvariant()
+    if ($ext -notin @(".cmd", ".bat")) {
+        return [PSCustomObject]@{
+            FileName   = $Executable
+            PrefixArgs = @()
+            Unwrapped  = $false
+        }
+    }
+
+    $dir = Split-Path -Path $Executable -Parent
+    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($Executable)
+
+    # 1) Prefer sibling native .exe with the same basename (e.g. agy.exe beside agy.cmd).
+    $siblingExe = Join-Path $dir "$baseName.exe"
+    if (Test-Path -LiteralPath $siblingExe -PathType Leaf) {
+        return [PSCustomObject]@{
+            FileName   = (Resolve-Path -LiteralPath $siblingExe).Path
+            PrefixArgs = @()
+            Unwrapped  = $true
+        }
+    }
+
+    # 2) Unwrap standard npm/node or .exe batch shims without ever invoking cmd.exe.
+    $content = Get-Content -LiteralPath $Executable -Raw -Encoding utf8 -ErrorAction Stop
+
+    $jsMatch = [regex]::Match(
+        $content,
+        '"(?:%~dp0|%dp0%)[\\/]*([^"\r\n]+\.(?:js|mjs|cjs))"',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+    if ($jsMatch.Success) {
+        $relScript = $jsMatch.Groups[1].Value -replace '/', '\'
+        $candidateScript = Join-Path $dir $relScript
+        if (Test-Path -LiteralPath $candidateScript -PathType Leaf) {
+            $resolvedScript = (Resolve-Path -LiteralPath $candidateScript).Path
+            $siblingNode = Join-Path $dir "node.exe"
+            $nodeExe = $null
+            if (Test-Path -LiteralPath $siblingNode -PathType Leaf) {
+                $nodeExe = (Resolve-Path -LiteralPath $siblingNode).Path
+            } else {
+                $nodeCmd = Get-Command -Name "node" -All -CommandType Application -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        -not [string]::IsNullOrWhiteSpace($_.Source) -and
+                        ([System.IO.Path]::GetExtension($_.Source).ToLowerInvariant() -notin @(".cmd", ".bat"))
+                    } |
+                    Select-Object -First 1
+                if ($nodeCmd) {
+                    $nodeExe = $nodeCmd.Source
+                }
+            }
+            if ($nodeExe) {
+                return [PSCustomObject]@{
+                    FileName   = $nodeExe
+                    PrefixArgs = @($resolvedScript)
+                    Unwrapped  = $true
+                }
+            }
+        }
+    }
+
+    $exeMatch = [regex]::Match(
+        $content,
+        '"(?:%~dp0|%dp0%)[\\/]*([^"\r\n]+\.exe)"',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+    if ($exeMatch.Success) {
+        $relExe = $exeMatch.Groups[1].Value -replace '/', '\'
+        $candidateExe = Join-Path $dir $relExe
+        if (Test-Path -LiteralPath $candidateExe -PathType Leaf) {
+            return [PSCustomObject]@{
+                FileName   = (Resolve-Path -LiteralPath $candidateExe).Path
+                PrefixArgs = @()
+                Unwrapped  = $true
+            }
+        }
+    }
+
+    throw "Refusing to execute batch wrapper '$Executable' through cmd.exe due to Windows command injection and multiline truncation risks. Point the corresponding CROSS_AGENT_*_BIN environment variable to the direct native executable (.exe) or a standard Node.js shim."
+}
+
+function Test-AllowedChildEnvVar {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$CanonicalTarget
+    )
+
+    $upper = $Name.ToUpperInvariant()
+
+    $baseExact = @(
+        "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
+        "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN",
+        "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+        "TEMP", "TMP", "TMPDIR", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_IDENTIFIER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "COLORTERM",
+        "NO_COLOR", "FORCE_COLOR", "TZ",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+        "NVM_HOME", "NVM_SYMLINK", "FNM_DIR", "VOLTA_HOME", "PNPM_HOME",
+        "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOROOT", "VIRTUAL_ENV",
+        "CONDA_PREFIX", "PYENV_ROOT", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"
+    )
+    if ($upper -in $baseExact) { return $true }
+    if ($upper.StartsWith("XDG_") -or $upper.StartsWith("DOTNET_")) { return $true }
+
+    switch ($CanonicalTarget) {
+        "codex" {
+            if ($upper -in @("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_HOME", "CODEX_API_KEY")) {
+                return $true
+            }
+            if ($upper.StartsWith("CODEX_OSS_") -or $upper.StartsWith("AZURE_OPENAI_")) {
+                return $true
+            }
+        }
+        "antigravity" {
+            if ($upper -in @(
+                "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
+                "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+                "ANTIGRAVITY_HOME", "ANTIGRAVITY_CONFIG_DIR"
+            )) {
+                return $true
+            }
+            if ($upper.StartsWith("ANTIGRAVITY_API_")) {
+                return $true
+            }
+        }
+        "workbuddy" {
+            if ($upper -in @(
+                "WORKBUDDY_HOME", "WORKBUDDY_API_KEY", "WORKBUDDY_BASE_URL",
+                "CODEBUDDY_HOME", "CODEBUDDY_API_KEY", "CODEBUDDY_BASE_URL"
+            )) {
+                return $true
+            }
+        }
+        "claude" {
+            if ($upper -in @(
+                "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_MODEL", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
+            )) {
+                return $true
+            }
+            if ($upper.StartsWith("ANTHROPIC_DEFAULT_")) {
+                return $true
+            }
+        }
+    }
+
+    return $false
+}
+
+function Set-FilteredChildEnvironment {
+    param(
+        [Parameter(Mandatory)][System.Diagnostics.ProcessStartInfo]$StartInfo,
+        [Parameter(Mandatory)][string]$CanonicalTarget,
+        [hashtable]$ExtraEnv = @{}
+    )
+
+    $existingKeys = @($StartInfo.Environment.Keys)
+    foreach ($key in $existingKeys) {
+        if (-not (Test-AllowedChildEnvVar -Name $key -CanonicalTarget $CanonicalTarget)) {
+            [void]$StartInfo.Environment.Remove($key)
+        }
+    }
+    foreach ($entry in $ExtraEnv.GetEnumerator()) {
+        $StartInfo.Environment[$entry.Key] = [string]$entry.Value
+    }
+}
+
 function Get-AgentVersionString {
     param(
         [string]$CanonicalTarget,
@@ -284,6 +464,12 @@ function Get-AgentVersionString {
         default       { @("--version") }
     }
 
+    try {
+        $launchSpec = Resolve-DirectLaunchSpec -Executable $Executable
+    } catch {
+        return "version-check-blocked: $($_.Exception.Message)"
+    }
+
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
@@ -291,17 +477,10 @@ function Get-AgentVersionString {
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-
-    $ext = [System.IO.Path]::GetExtension($Executable).ToLowerInvariant()
-    if ($ext -in @(".cmd", ".bat")) {
-        $psi.FileName = "cmd.exe"
-        $psi.ArgumentList.Add("/d")
-        $psi.ArgumentList.Add("/c")
-        $psi.ArgumentList.Add($Executable)
-    } else {
-        $psi.FileName = $Executable
-    }
+    $psi.FileName = $launchSpec.FileName
+    foreach ($pa in $launchSpec.PrefixArgs) { $psi.ArgumentList.Add($pa) }
     foreach ($a in $verArgs) { $psi.ArgumentList.Add($a) }
+    Set-FilteredChildEnvironment -StartInfo $psi -CanonicalTarget $CanonicalTarget
 
     $proc = [System.Diagnostics.Process]::new()
     $proc.StartInfo = $psi
@@ -335,8 +514,15 @@ function Test-IsGitRepo {
 }
 
 $currentDepth = 0
+$depthValid = $true
 if (-not [string]::IsNullOrWhiteSpace($env:CROSS_AGENT_DEPTH)) {
-    [void][int]::TryParse($env:CROSS_AGENT_DEPTH, [ref]$currentDepth)
+    $parsedDepth = 0
+    if (-not [int]::TryParse($env:CROSS_AGENT_DEPTH.Trim(), [ref]$parsedDepth) -or $parsedDepth -lt 0) {
+        $depthValid = $false
+        $currentDepth = -1
+    } else {
+        $currentDepth = $parsedDepth
+    }
 }
 
 if ($ListAgents) {
@@ -364,7 +550,7 @@ if ($ListAgents) {
 
     $report = [PSCustomObject]@{
         CallerHost = Get-CurrentCallerHost
-        Depth      = $currentDepth
+        Depth      = if ($depthValid) { $currentDepth } else { "invalid:$($env:CROSS_AGENT_DEPTH)" }
         CallChain  = if ([string]::IsNullOrWhiteSpace($env:CROSS_AGENT_CHAIN)) { "none" } else { $env:CROSS_AGENT_CHAIN }
         Agents     = @($results)
     }
@@ -377,8 +563,57 @@ if ($ListAgents) {
     return
 }
 
+if (-not $depthValid) {
+    throw "Cross-agent recursion guard failed closed: invalid CROSS_AGENT_DEPTH='$($env:CROSS_AGENT_DEPTH)' (expected a non-negative integer)."
+}
+
+if ($env:ROADMAP_RUNNER_ACTIVE -eq "1") {
+    throw "Cross-agent invocation blocked: ROADMAP_RUNNER_ACTIVE=1 is active. Automated roadmap workers must not invoke external cross-agent orchestrators."
+}
+
+$inheritedModeRaw = [Environment]::GetEnvironmentVariable("CROSS_AGENT_MODE")
+$inheritedReadOnly = $false
+if (-not [string]::IsNullOrWhiteSpace($inheritedModeRaw)) {
+    $normalizedInheritedMode = $inheritedModeRaw.Trim().ToLowerInvariant()
+    if ($normalizedInheritedMode -eq "read-only") {
+        $inheritedReadOnly = $true
+    } elseif ($normalizedInheritedMode -ne "workspace-write") {
+        throw "Read-only guard failed closed: invalid CROSS_AGENT_MODE='$inheritedModeRaw' (expected 'read-only' or 'workspace-write')."
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($env:CODEX_SANDBOX) -and
+    $env:CODEX_SANDBOX.Trim().Equals("read-only", [System.StringComparison]::OrdinalIgnoreCase)) {
+    $inheritedReadOnly = $true
+}
+
+if ($inheritedReadOnly -and $Mode -ne "read-only") {
+    throw "Read-only escalation blocked: inherited read-only context forbids -Mode '$Mode'."
+}
+
 $canonicalTarget = Resolve-AgentName -Name $Target
 $resolvedWorkingDir = (Resolve-Path -LiteralPath $WorkingDir).Path
+
+if (-not [string]::IsNullOrWhiteSpace($Model) -and ($Model -match '[\r\n\0]' -or $Model.StartsWith("-"))) {
+    throw "Invalid -Model value '$Model'."
+}
+if (-not [string]::IsNullOrWhiteSpace($SessionId) -and ($SessionId -match '[\r\n\0\s]' -or $SessionId.StartsWith("-"))) {
+    throw "Invalid -SessionId value '$SessionId'."
+}
+
+if ($Mode -eq "read-only" -and $ExtraArgs.Count -gt 0) {
+    $forbiddenReadOnlyFlags = @(
+        "--sandbox", "--full-auto", "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-skip-permissions", "--permission-mode", "--mode"
+    )
+    foreach ($ea in $ExtraArgs) {
+        $eaLower = ($ea -as [string] ?? "").Trim().ToLowerInvariant()
+        foreach ($flag in $forbiddenReadOnlyFlags) {
+            if ($eaLower -eq $flag -or $eaLower.StartsWith("$flag=")) {
+                throw "Read-only sandbox override blocked in -ExtraArgs: '$ea' is not allowed when -Mode is 'read-only'."
+            }
+        }
+    }
+}
 
 if ([string]::IsNullOrWhiteSpace($Prompt) -and [string]::IsNullOrWhiteSpace($PromptFile)) {
     throw "Provide either -Prompt or -PromptFile."
@@ -395,15 +630,31 @@ if (-not [string]::IsNullOrWhiteSpace($PromptFile)) {
     }
 }
 
+$detectedCallerHost = Get-CurrentCallerHost
 $callerHost = if (-not [string]::IsNullOrWhiteSpace($Caller)) {
     $Caller.Trim().ToLowerInvariant()
 } else {
-    Get-CurrentCallerHost
+    $detectedCallerHost
 }
 
-# Recursion, loop, and self-invocation guards
-if ($currentDepth -ge $MaxDepth) {
-    throw "Cross-agent recursion blocked: current depth ($currentDepth) >= MaxDepth ($MaxDepth). Chain: '$($env:CROSS_AGENT_CHAIN)'."
+# Recursion, loop, and self-invocation guards (fail-closed for nested contexts)
+$effectiveMaxDepth = $MaxDepth
+if ($currentDepth -ge 1) {
+    $inheritedMaxDepth = 1
+    if (-not [string]::IsNullOrWhiteSpace($env:CROSS_AGENT_MAX_DEPTH)) {
+        $parsedMax = 0
+        if ([int]::TryParse($env:CROSS_AGENT_MAX_DEPTH.Trim(), [ref]$parsedMax) -and $parsedMax -ge 1) {
+            $inheritedMaxDepth = $parsedMax
+        }
+    }
+    $effectiveMaxDepth = [Math]::Min($MaxDepth, $inheritedMaxDepth)
+    if ($AllowSelf -or $AllowLoop) {
+        throw "Cross-agent recursion guard blocked: nested invocations (depth=$currentDepth) cannot pass -AllowSelf or -AllowLoop."
+    }
+}
+
+if ($currentDepth -ge $effectiveMaxDepth) {
+    throw "Cross-agent recursion blocked: current depth ($currentDepth) >= effective MaxDepth ($effectiveMaxDepth). Chain: '$($env:CROSS_AGENT_CHAIN)'."
 }
 
 $existingChain = if (-not [string]::IsNullOrWhiteSpace($env:CROSS_AGENT_CHAIN)) {
@@ -412,14 +663,16 @@ $existingChain = if (-not [string]::IsNullOrWhiteSpace($env:CROSS_AGENT_CHAIN)) 
     $callerHost
 }
 
-$chainParts = @($existingChain -split '->' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+$chainParts = @($existingChain -split '->' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
-if (($callerHost -eq $canonicalTarget) -and (-not $AllowSelf)) {
-    throw "Self-invocation blocked: caller '$callerHost' equals target '$canonicalTarget'. Prefer native subagents or pass -AllowSelf explicitly."
+$isSelfInvocation = ($callerHost -eq $canonicalTarget) -or
+    ($detectedCallerHost -ne "unknown" -and $detectedCallerHost -eq $canonicalTarget)
+if ($isSelfInvocation -and (-not $AllowSelf)) {
+    throw "Self-invocation blocked: caller '$callerHost' (detected: '$detectedCallerHost') matches target '$canonicalTarget'. Prefer native subagents or pass -AllowSelf explicitly at top level."
 }
 
 if (($currentDepth -gt 0) -and ($chainParts -contains $canonicalTarget) -and (-not $AllowLoop)) {
-    throw "Cross-agent loop blocked: target '$canonicalTarget' already exists in call chain '$existingChain'. Pass -AllowLoop only when intentionally overriding."
+    throw "Cross-agent loop blocked: target '$canonicalTarget' already exists in call chain '$existingChain'."
 }
 
 $nextDepth = $currentDepth + 1
@@ -438,11 +691,7 @@ if (-not $resolvedAgent.Available) {
     throw "Target agent '$canonicalTarget' CLI not found (source: $($resolvedAgent.Source)). Install the CLI or set `$env:$($resolvedAgent.EnvVar) to its executable path."
 }
 
-$automationGuardrail = if ($env:ROADMAP_RUNNER_ACTIVE -eq "1") {
-    "`nAutomation pipeline active (ROADMAP_RUNNER_ACTIVE=1): Do NOT run git commit/push/reset/rebase or invoke roadmap-runner."
-} else {
-    ""
-}
+$launchSpec = Resolve-DirectLaunchSpec -Executable $resolvedAgent.Executable
 
 $effectivePrompt = if ($RawPrompt) {
     $promptText
@@ -451,7 +700,7 @@ $effectivePrompt = if ($RawPrompt) {
 [Cross-Agent Delegation Guardrail]
 Caller: $callerHost | Chain: $nextChain | Mode: $Mode
 You are invoked as a delegated worker. Complete this task directly in the current workspace.
-Do NOT invoke external agents or cross-agent-invoke recursively.$automationGuardrail
+Do NOT invoke external agents or cross-agent-invoke recursively.
 Return concrete evidence (file paths, line numbers, command results, or explicit unknowns).
 
 $promptText
@@ -477,9 +726,10 @@ switch ($canonicalTarget) {
     "codex" {
         $argList.Add("exec")
         if (-not [string]::IsNullOrWhiteSpace($SessionId)) {
-            if ($PSBoundParameters.ContainsKey("Mode")) {
-                Write-Warning "codex exec resume inherits the original session's sandbox policy; -Mode '$Mode' is not re-applied."
+            if ($Mode -eq "read-only") {
+                throw "Codex resume blocked in read-only mode: 'codex exec resume' inherits the original session's sandbox policy and cannot enforce read-only isolation. Start a fresh read-only Codex invocation without -SessionId, or pass -Mode workspace-write explicitly in a writable context."
             }
+            Write-Warning "codex exec resume inherits the original session's sandbox policy; ensure session '$SessionId' matches the intended workspace-write boundary."
             $argList.Add("resume")
             if (-not [string]::IsNullOrWhiteSpace($Model)) {
                 $argList.Add("--model")
@@ -534,7 +784,7 @@ switch ($canonicalTarget) {
         $argList.Add($OutputFormat)
         $argList.Add("--print-timeout")
         $argList.Add("${TimeoutSeconds}s")
-        # Always disable slash command expansion in headless --print mode so --mode plan does not inject interactive /plan artifact/approval workflows.
+        # Always disable slash command expansion in headless print mode so --mode plan does not inject interactive /plan artifact/approval workflows.
         $argList.Add("--disable-slash-commands")
         if (-not [string]::IsNullOrWhiteSpace($Model)) {
             $argList.Add("--model")
@@ -549,8 +799,8 @@ switch ($canonicalTarget) {
             $argList.Add($SessionId)
         }
         foreach ($ea in $ExtraArgs) { $argList.Add($ea) }
-        $argList.Add("--print=$effectivePrompt")
-        $useStdinPrompt = $false
+        # Deliver prompt via UTF-8 stdin pipe (aligned with roadmap-runner) to avoid CLI argument length/escaping issues.
+        $useStdinPrompt = $true
     }
     "workbuddy" {
         $wbPermMode = if ($Mode -eq "workspace-write") { "acceptEdits" } else { "plan" }
@@ -602,28 +852,12 @@ $displayArgs = @($argList | ForEach-Object {
     }
 })
 
-if ($DryRun) {
-    $dryResult = [PSCustomObject]@{
-        DryRun          = $true
-        Target          = $canonicalTarget
-        Caller          = $callerHost
-        CallChain       = $nextChain
-        NextDepth       = $nextDepth
-        Mode            = $Mode
-        WorkingDir      = $resolvedWorkingDir
-        Executable      = $resolvedAgent.Executable
-        Source          = $resolvedAgent.Source
-        UseStdinPrompt  = $useStdinPrompt
-        Arguments       = $displayArgs
-        TimeoutSeconds  = $TimeoutSeconds
-        StderrLog       = if ([string]::IsNullOrWhiteSpace($StderrLog)) { $null } else { $StderrLog }
-    }
-    if ($AsJson) {
-        $dryResult | ConvertTo-Json -Depth 4
-    } else {
-        $dryResult
-    }
-    return
+$childGovernanceEnv = @{
+    CROSS_AGENT_DEPTH     = "$nextDepth"
+    CROSS_AGENT_MAX_DEPTH = "$effectiveMaxDepth"
+    CROSS_AGENT_CHAIN     = $nextChain
+    CROSS_AGENT_CALLER    = $callerHost
+    CROSS_AGENT_MODE      = $Mode
 }
 
 $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -634,22 +868,39 @@ $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+$psi.FileName = $launchSpec.FileName
+foreach ($pa in $launchSpec.PrefixArgs) { $psi.ArgumentList.Add($pa) }
+foreach ($a in $argList) { $psi.ArgumentList.Add($a) }
+Set-FilteredChildEnvironment -StartInfo $psi -CanonicalTarget $canonicalTarget -ExtraEnv $childGovernanceEnv
 
-$ext = [System.IO.Path]::GetExtension($resolvedAgent.Executable).ToLowerInvariant()
-if ($ext -in @(".cmd", ".bat")) {
-    $psi.FileName = "cmd.exe"
-    $psi.ArgumentList.Add("/d")
-    $psi.ArgumentList.Add("/c")
-    $psi.ArgumentList.Add($resolvedAgent.Executable)
-    foreach ($a in $argList) { $psi.ArgumentList.Add($a) }
-} else {
-    $psi.FileName = $resolvedAgent.Executable
-    foreach ($a in $argList) { $psi.ArgumentList.Add($a) }
+if ($DryRun) {
+    $dryResult = [PSCustomObject]@{
+        DryRun             = $true
+        Target             = $canonicalTarget
+        Caller             = $callerHost
+        CallChain          = $nextChain
+        NextDepth          = $nextDepth
+        EffectiveMaxDepth  = $effectiveMaxDepth
+        Mode               = $Mode
+        InheritedReadOnly  = $inheritedReadOnly
+        WorkingDir         = $resolvedWorkingDir
+        Executable         = $resolvedAgent.Executable
+        LaunchFileName     = $launchSpec.FileName
+        LaunchPrefixArgs   = @($launchSpec.PrefixArgs)
+        Source             = $resolvedAgent.Source
+        UseStdinPrompt     = $useStdinPrompt
+        Arguments          = $displayArgs
+        AllowedEnvVarNames = @($psi.Environment.Keys | Sort-Object)
+        TimeoutSeconds     = $TimeoutSeconds
+        StderrLog          = if ([string]::IsNullOrWhiteSpace($StderrLog)) { $null } else { $StderrLog }
+    }
+    if ($AsJson) {
+        $dryResult | ConvertTo-Json -Depth 4
+    } else {
+        $dryResult
+    }
+    return
 }
-
-$psi.Environment["CROSS_AGENT_DEPTH"] = "$nextDepth"
-$psi.Environment["CROSS_AGENT_CHAIN"] = $nextChain
-$psi.Environment["CROSS_AGENT_CALLER"] = $callerHost
 
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $proc = [System.Diagnostics.Process]::new()

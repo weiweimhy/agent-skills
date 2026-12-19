@@ -66,14 +66,30 @@ def run_cmd(
     merged_env.setdefault("PYTHONIOENCODING", "utf-8")
     if env:
         merged_env.update(env)
-    proc = subprocess.run(
-        list(cmd),
-        cwd=str(cwd) if cwd else None,
-        capture_output=True,
-        timeout=timeout,
-        env=merged_env,
-    )
-    return proc.returncode, decode_bytes(proc.stdout), decode_bytes(proc.stderr)
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            timeout=timeout,
+            env=merged_env,
+        )
+        return proc.returncode, decode_bytes(proc.stdout), decode_bytes(proc.stderr)
+    except subprocess.TimeoutExpired as exc:
+        out_bytes = (
+            exc.stdout
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout.encode("utf-8", errors="replace") if isinstance(exc.stdout, str) else b"")
+        )
+        err_bytes = (
+            exc.stderr
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr.encode("utf-8", errors="replace") if isinstance(exc.stderr, str) else b"")
+        )
+        err_text = decode_bytes(err_bytes).strip()
+        timeout_msg = f"Command timed out after {timeout}s"
+        combined_err = f"{timeout_msg}: {err_text}" if err_text else timeout_msg
+        return 124, decode_bytes(out_bytes), combined_err
 
 
 def find_bbdown() -> Optional[str]:
@@ -101,9 +117,67 @@ def find_cookie_file(explicit: Optional[str]) -> Optional[str]:
     return None
 
 
+BILIBILI_ALLOWED_HOSTS = frozenset({"bilibili.com", "b23.tv"})
+
+
+def validate_video_url(url: str) -> str:
+    """Validate that a user-supplied video URL uses http/https and cannot inject CLI flags."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("URL cannot be empty.")
+    if cleaned.startswith("-"):
+        raise ValueError("URL cannot start with '-' (potential CLI argument injection).")
+    if re.search(r"[\s\x00-\x1f\x7f]", cleaned):
+        raise ValueError("URL cannot contain whitespace or control characters.")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme '{scheme or 'missing'}': only http and https are allowed.")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("URL must include a valid hostname.")
+    return cleaned
+
+
 def is_bilibili_url(url: str) -> bool:
-    host = urlparse(url).netloc.lower()
-    return "bilibili.com" in host or host.endswith("b23.tv")
+    parsed = urlparse((url or "").strip())
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == allowed or host.endswith(f".{allowed}") for allowed in BILIBILI_ALLOWED_HOSTS)
+
+
+def sanitize_error_text(text: str, cookie_file: Optional[str] = None) -> str:
+    """Redact cookie file paths, auth headers, and token query parameters from stderr snippets."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if cookie_file:
+        cleaned = cleaned.replace(cookie_file, "<cookies-file>")
+        cleaned = cleaned.replace(cookie_file.replace("\\", "/"), "<cookies-file>")
+    cleaned = re.sub(
+        r"(?i)(--cookies(?:=|\s+))(?:\"[^\"]+\"|'[^']+'|\S+)",
+        r"\1<cookies-file>",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?i)(authorization\s*:\s*bearer\s+)[^\s\"'`]+",
+        r"\1[REDACTED]",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?i)([?&](?:access_token|refresh_token|token|auth|api_key|key|sig|signature|secret|sessdata|bili_jct)=)[^&\s\"'`]+",
+        r"\1[REDACTED]",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?i)\b(cookie\s*:\s*|sessdata=|bili_jct=)[^\r\n;\"']+",
+        r"\1[REDACTED]",
+        cleaned,
+    )
+    return cleaned
 
 
 def extract_bvid(text: str) -> Optional[str]:
@@ -587,6 +661,25 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
+    try:
+        url = validate_video_url(args.url)
+    except ValueError as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    bili = is_bilibili_url(url)
+    if args.engine == "bbdown" and not bili:
+        print(
+            json.dumps(
+                {
+                    "status": "error",
+                    "error": "BBDown engine only supports verified Bilibili URLs (bilibili.com / b23.tv).",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
+
     tools = detect_tools()
     if not tools["yt_dlp"]["installed"]:
         print(
@@ -602,15 +695,13 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         )
         return 1
 
-    url = args.url
-    bili = is_bilibili_url(url)
     cookie_file = find_cookie_file(args.cookies)
     browser = args.cookies_from_browser
     prompts: List[Dict[str, Any]] = []
     warnings: List[str] = []
 
     # Step 1: Fetch metadata via yt-dlp
-    meta_cmd = build_ytdlp_base_cmd(cookie_file, browser) + ["--skip-download", "-J", url]
+    meta_cmd = build_ytdlp_base_cmd(cookie_file, browser) + ["--skip-download", "-J", "--", url]
     rc, out, err = run_cmd(meta_cmd, timeout=90)
     edge_abe_blocked = False
 
@@ -625,7 +716,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                     "Edge Cookie 被 Windows App-Bound Encryption 拦截；安装 BBDown 并扫码登录一次可稳定解析 B站高清流与 AI 字幕。"
                 )
             )
-        meta_cmd = build_ytdlp_base_cmd(None, None) + ["--skip-download", "-J", url]
+        meta_cmd = build_ytdlp_base_cmd(None, None) + ["--skip-download", "-J", "--", url]
         rc, out, err = run_cmd(meta_cmd, timeout=90)
 
     metadata: Dict[str, Any] = {
@@ -663,7 +754,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         except json.JSONDecodeError:
             warnings.append("yt-dlp 返回的元数据无法解析为 JSON。")
     else:
-        warnings.append(f"yt-dlp 获取元数据失败：{err.strip()[:260]}")
+        warnings.append(f"yt-dlp 获取元数据失败：{sanitize_error_text(err, cookie_file)[:260]}")
 
     work_dir = (
         Path(args.out_dir).resolve()
@@ -684,13 +775,13 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     sub_file: Optional[Path] = None
 
     if bili and args.engine in ("auto", "bbdown") and tools["bbdown"]["installed"]:
-        bb_cmd = [tools["bbdown"]["path"], "--sub-only", "--work-dir", str(sub_dir), url]
+        bb_cmd = [tools["bbdown"]["path"], "--sub-only", "--work-dir", str(sub_dir), "--", url]
         bb_rc, _bb_out, bb_err = run_cmd(bb_cmd, cwd=sub_dir, timeout=120)
         sub_file = choose_best_subtitle_file(sub_dir)
         if sub_file:
             transcript_source = "bbdown_subtitle"
         elif bb_rc != 0:
-            warnings.append(f"BBDown 字幕拉取未命中，将回退 yt-dlp：{bb_err.strip()[:200]}")
+            warnings.append(f"BBDown 字幕拉取未命中，将回退 yt-dlp：{sanitize_error_text(bb_err, cookie_file)[:200]}")
 
     if not sub_file and args.engine in ("auto", "ytdlp"):
         active_browser = None if edge_abe_blocked else browser
@@ -704,6 +795,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             "vtt/srt/best",
             "-o",
             str(sub_dir / "%(id)s.%(ext)s"),
+            "--",
             url,
         ]
         s_rc, _s_out, s_err = run_cmd(sub_cmd, timeout=120)
@@ -795,8 +887,24 @@ def cmd_split_text(args: argparse.Namespace) -> int:
 
 def cmd_download(args: argparse.Namespace) -> int:
     tools = detect_tools()
-    url = args.url
+    try:
+        url = validate_video_url(args.url)
+    except ValueError as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
     bili = is_bilibili_url(url)
+    if args.engine == "bbdown" and not bili:
+        print(
+            json.dumps(
+                {
+                    "status": "error",
+                    "error": "BBDown engine only supports verified Bilibili URLs (bilibili.com / b23.tv).",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
     cookie_file = find_cookie_file(args.cookies)
     browser = args.cookies_from_browser
     out_dir = (
@@ -838,8 +946,8 @@ def cmd_download(args: argparse.Namespace) -> int:
         if args.mode == "audio":
             bb_cmd.append("--audio-only")
         elif args.quality:
-            bb_cmd.extend(["-dfn-priority", args.quality])
-        bb_cmd.append(url)
+            bb_cmd.extend(["--dfn-priority", args.quality])
+        bb_cmd.extend(["--", url])
         rc, out, err = run_cmd(bb_cmd, cwd=out_dir, timeout=1800)
         if rc != 0:
             print(
@@ -847,7 +955,7 @@ def cmd_download(args: argparse.Namespace) -> int:
                     {
                         "status": "error",
                         "engine": "bbdown",
-                        "error": (err or out).strip()[-400:],
+                        "error": sanitize_error_text(err or out, cookie_file)[-400:],
                         "hint": "若提示未登录或画质受限，请先在终端执行 BBDown login 扫码登录。",
                     },
                     ensure_ascii=False,
@@ -865,7 +973,7 @@ def cmd_download(args: argparse.Namespace) -> int:
             dl_cmd.extend(["-f", "bestaudio/best", "-x", "--audio-format", "m4a"])
         else:
             dl_cmd.extend(["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4"])
-        dl_cmd.extend(["-o", str(out_dir / "%(id)s.%(ext)s"), url])
+        dl_cmd.extend(["-o", str(out_dir / "%(id)s.%(ext)s"), "--", url])
         rc, out, err = run_cmd(dl_cmd, timeout=1800)
         if rc != 0:
             prompts = []
@@ -880,7 +988,7 @@ def cmd_download(args: argparse.Namespace) -> int:
                     {
                         "status": "error",
                         "engine": "yt-dlp",
-                        "error": (err or out).strip()[-400:],
+                        "error": sanitize_error_text(err or out, cookie_file)[-400:],
                         "prompts": prompts,
                     },
                     ensure_ascii=False,

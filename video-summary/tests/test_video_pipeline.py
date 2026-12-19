@@ -101,6 +101,143 @@ class VideoPipelineUnitTests(unittest.TestCase):
         self.assertTrue(vp.is_edge_or_chrome_abe_error("ERROR: Failed to decrypt with DPAPI / App-Bound Encryption"))
         self.assertFalse(vp.is_edge_or_chrome_abe_error("ERROR: Video unavailable"))
 
+    def test_p0_3_validate_video_url_blocks_arg_injection_and_bad_schemes(self) -> None:
+        self.assertEqual(
+            vp.validate_video_url("https://www.bilibili.com/video/BV1xx411c7m9"),
+            "https://www.bilibili.com/video/BV1xx411c7m9",
+        )
+        for bad_url in [
+            "--exec=calc",
+            "-o/tmp/pwn",
+            "file:///etc/passwd",
+            "ftp://example.com/v.mp4",
+            "javascript:alert(1)",
+            "https://example.com/a b",
+            "https://example.com/\nevil",
+            "",
+        ]:
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_url!r}"):
+                vp.validate_video_url(bad_url)
+
+        for cli_args in [
+            ["fetch", "--url=--exec=whoami"],
+            ["fetch", "--url", "file:///etc/passwd"],
+            ["download", "--url=--exec=whoami"],
+        ]:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = vp.main(cli_args)
+            self.assertEqual(rc, 1)
+            res = json.loads(buf.getvalue())
+            self.assertEqual(res["status"], "error")
+
+    def test_p1_2_is_bilibili_url_strict_hostname_matching(self) -> None:
+        for good in [
+            "https://www.bilibili.com/video/BV1xx411c7m9",
+            "https://bilibili.com/video/BV1xx411c7m9",
+            "https://m.bilibili.com/video/BV1xx411c7m9",
+            "https://b23.tv/abc123",
+            "http://sub.b23.tv/abc123",
+        ]:
+            self.assertTrue(vp.is_bilibili_url(good), f"Expected Bilibili URL: {good}")
+
+        for bad in [
+            "https://evil-bilibili.com/video/BV1xx411c7m9",
+            "https://bilibili.com.evil.org/video/BV1xx411c7m9",
+            "https://fakeb23.tv/abc",
+            "https://b23.tv.attacker.com/abc",
+            "file://www.bilibili.com/video/BV1xx411c7m9",
+        ]:
+            self.assertFalse(vp.is_bilibili_url(bad), f"Expected non-Bilibili URL: {bad}")
+
+    def test_p0_3_and_p1_2_bbdown_uses_double_dash_dfn_priority_and_option_terminator(self) -> None:
+        fake_tools = {
+            "yt_dlp": {"installed": True, "path": "yt-dlp"},
+            "ffmpeg": {"installed": True, "path": "ffmpeg"},
+            "ffprobe": {"installed": False, "path": None},
+            "bbdown": {"installed": True, "path": "BBDown"},
+            "node": {"installed": True, "path": "node"},
+            "faster_whisper": {"installed": False},
+            "cookie_file_env_configured": False,
+        }
+        seen_cmds: list[list[str]] = []
+
+        def fake_run_cmd(cmd, cwd=None, timeout=300, env=None):
+            seen_cmds.append(list(cmd))
+            return 0, "ok", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with mock.patch.object(vp, "detect_tools", return_value=fake_tools), mock.patch.object(
+                vp, "run_cmd", side_effect=fake_run_cmd
+            ), redirect_stdout(buf):
+                rc = vp.main(
+                    [
+                        "download",
+                        "--url",
+                        "https://www.bilibili.com/video/BV1xx411c7m9",
+                        "--out-dir",
+                        tmp,
+                        "--mode",
+                        "video",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_cmds), 1)
+            cmd = seen_cmds[0]
+            self.assertIn("--dfn-priority", cmd)
+            self.assertNotIn("-dfn-priority", cmd)
+            self.assertEqual(cmd[-2:], ["--", "https://www.bilibili.com/video/BV1xx411c7m9"])
+
+    def test_p0_3_ytdlp_download_and_fetch_include_double_dash_before_url(self) -> None:
+        fake_tools = {
+            "yt_dlp": {"installed": True, "path": "yt-dlp"},
+            "ffmpeg": {"installed": True, "path": "ffmpeg"},
+            "ffprobe": {"installed": False, "path": None},
+            "bbdown": {"installed": False, "path": None},
+            "node": {"installed": True, "path": "node"},
+            "faster_whisper": {"installed": False},
+            "cookie_file_env_configured": False,
+        }
+        seen_cmds: list[list[str]] = []
+
+        def fake_run_cmd(cmd, cwd=None, timeout=300, env=None):
+            seen_cmds.append(list(cmd))
+            if "-J" in cmd:
+                return 0, json.dumps({"id": "vid1", "title": "Demo", "duration": 10}), ""
+            return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with mock.patch.object(vp, "detect_tools", return_value=fake_tools), mock.patch.object(
+                vp, "run_cmd", side_effect=fake_run_cmd
+            ), redirect_stdout(buf):
+                rc = vp.main(["fetch", "--url", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "--out-dir", tmp])
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(len(seen_cmds), 2)
+            for cmd in seen_cmds:
+                self.assertEqual(cmd[-2:], ["--", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+
+    def test_p1_2_run_cmd_catches_timeout_and_sanitizes_errors(self) -> None:
+        with mock.patch.object(
+            subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["yt-dlp"], timeout=5, output=b"", stderr=b"slow"),
+        ):
+            rc, out, err = vp.run_cmd(["yt-dlp", "--version"], timeout=5)
+        self.assertEqual(rc, 124)
+        self.assertEqual(out, "")
+        self.assertIn("timed out after 5s", err)
+
+        sanitized = vp.sanitize_error_text(
+            "ERROR: --cookies /home/u/cookies.txt failed for https://x.test?token=secret123&SESSDATA=abc",
+            cookie_file="/home/u/cookies.txt",
+        )
+        self.assertNotIn("/home/u/cookies.txt", sanitized)
+        self.assertNotIn("secret123", sanitized)
+        self.assertNotIn("SESSDATA=abc", sanitized)
+        self.assertIn("<cookies-file>", sanitized)
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
     def test_compress_split_and_hd_keyframes_with_real_ffmpeg(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

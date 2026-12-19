@@ -11,7 +11,9 @@ import {
   buildDefaultOutPath,
   buildPreviewHtml,
   detectSvgSize,
+  escapeHtmlAttr,
   findBrowser,
+  isExecutableFile,
   parseArgs as parseRenderArgs,
   readPngDimensions,
   sortChromiumRevisionDirs,
@@ -343,6 +345,33 @@ test("render-preview helpers: CLI validation, buildPreviewHtml scoping, detectSv
   assert.ok(!html.includes("animation: none"), "freeze mode must not use animation: none");
   assert.ok(!html.includes("animation-delay: 0s"), "freeze mode must preserve original animation-delay at t=0");
   assert.ok(html.includes("document.getAnimations"), "freeze mode should seek Web Animations to t=0");
+  assert.match(html, /Content-Security-Policy" content="[^"]*default-src 'none'/, "HTML wrapper must enforce strict CSP");
+  assert.match(html, /script-src 'sha256-[A-Za-z0-9+/=]+'/, "freeze mode CSP must allow only hash-pinned freeze script");
+  assert.doesNotMatch(html, /script-src[^"]*'unsafe-inline'/, "freeze mode CSP must never allow unsafe-inline scripts");
+
+  const staticHtml = buildPreviewHtml(EXAMPLE_SVG, "<svg></svg>", 1280, 720, { bg: "transparent", freeze: false });
+  assert.match(staticHtml, /script-src 'none'/, "non-freeze mode CSP must disable all scripts");
+  assert.match(staticHtml, /connect-src 'none'/, "CSP must disable outbound network requests");
+
+  const weirdPath = path.join(os.tmpdir(), 'dir"quote<tag>&amp', 'pic"<1>.svg');
+  const escapedHtml = buildPreviewHtml(weirdPath, "<svg></svg>", 400, 300, { bg: "transparent", freeze: false });
+  assert.ok(escapedHtml.includes("<title>pic&quot;&lt;1&gt;.svg</title>"), "title must be HTML-escaped");
+  assert.equal(escapeHtmlAttr(`a"b'c<d>e&f`), "a&quot;b&#39;c&lt;d&gt;e&amp;f");
+
+  const tmpCmdDir = fs.mkdtempSync(path.join(os.tmpdir(), "svg-craft-win-exec-"));
+  try {
+    const cmdFile = path.join(tmpCmdDir, "fake-browser.cmd");
+    const batFile = path.join(tmpCmdDir, "fake-browser.bat");
+    const exeFile = path.join(tmpCmdDir, "fake-browser.exe");
+    fs.writeFileSync(cmdFile, "@echo off\n", "utf8");
+    fs.writeFileSync(batFile, "@echo off\n", "utf8");
+    fs.writeFileSync(exeFile, "MZ", "utf8");
+    assert.equal(isExecutableFile(cmdFile, "win32"), false, "win32 browser discovery must reject .cmd");
+    assert.equal(isExecutableFile(batFile, "win32"), false, "win32 browser discovery must reject .bat");
+    assert.equal(isExecutableFile(exeFile, "win32"), true, "win32 browser discovery must accept .exe");
+  } finally {
+    fs.rmSync(tmpCmdDir, { recursive: true, force: true });
+  }
 
   assert.throws(() => findBrowser(SKILL_ROOT), /不是有效的可执行文件/);
   assert.throws(() => findBrowser(path.join(SKILL_ROOT, "SKILL.md")), /不是有效的可执行文件/);

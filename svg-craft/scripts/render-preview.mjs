@@ -10,7 +10,16 @@ import { isCliEntry, lintSvg, parseXml } from "./lint-svg.mjs";
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
-const WIN_EXEC_EXTS = new Set([".exe", ".cmd", ".bat", ".com"]);
+const WIN_EXEC_EXTS = new Set([".exe", ".com"]);
+
+export function escapeHtmlAttr(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 export function validateBg(bg) {
   if (!bg || typeof bg !== "string") {
@@ -325,46 +334,56 @@ export function readPngDimensions(pngPath) {
 }
 
 export function buildPreviewHtml(svgPath, svgContent, width, height, opts) {
-  const baseHref = pathToFileURL(path.dirname(svgPath) + path.sep).href;
-  const freezeCss = opts.freeze
+  const safeWidth = Number.isFinite(width) && width > 0 ? Math.ceil(width) : 1280;
+  const safeHeight = Number.isFinite(height) && height > 0 ? Math.ceil(height) : 720;
+  const safeBg = validateBg(opts?.bg ?? "transparent");
+  const baseHref = escapeHtmlAttr(pathToFileURL(path.dirname(svgPath) + path.sep).href);
+  const pageTitle = escapeHtmlAttr(path.basename(svgPath));
+  const freezeCss = opts?.freeze
     ? `*, *::before, *::after { animation-play-state: paused !important; transition-duration: 0s !important; }`
     : "";
-  const freezeScript = opts.freeze
-    ? `<script>
-    const rootSvg = document.querySelector("body > svg");
-    if (rootSvg && typeof rootSvg.pauseAnimations === "function") {
-      rootSvg.pauseAnimations();
-      try { rootSvg.setCurrentTime(0); } catch {}
-    }
-    if (typeof document.getAnimations === "function") {
-      for (const anim of document.getAnimations({ subtree: true })) {
-        try {
-          anim.pause();
-          anim.currentTime = 0;
-        } catch {}
-      }
-    }
-  </script>`
+  const freezeScriptBody = opts?.freeze
+    ? `\n    const rootSvg = document.querySelector("body > svg");\n    if (rootSvg && typeof rootSvg.pauseAnimations === "function") {\n      rootSvg.pauseAnimations();\n      try { rootSvg.setCurrentTime(0); } catch {}\n    }\n    if (typeof document.getAnimations === "function") {\n      for (const anim of document.getAnimations({ subtree: true })) {\n        try {\n          anim.pause();\n          anim.currentTime = 0;\n        } catch {}\n      }\n    }\n  `
     : "";
+  const cspDirectives = [
+    "default-src 'none'",
+    "style-src 'unsafe-inline'",
+    "img-src data:",
+    "font-src data:",
+    "connect-src 'none'",
+    "object-src 'none'",
+    "frame-src 'none'",
+  ];
+  let freezeScript = "";
+  if (opts?.freeze) {
+    const scriptHash = crypto.createHash("sha256").update(freezeScriptBody, "utf8").digest("base64");
+    cspDirectives.push(`script-src 'sha256-${scriptHash}'`);
+    freezeScript = `<script>${freezeScriptBody}</script>`;
+  } else {
+    cspDirectives.push("script-src 'none'");
+  }
+  const cspContent = cspDirectives.join("; ");
 
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="${cspContent}" />
+  <title>${pageTitle}</title>
   <base href="${baseHref}" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     ${freezeCss}
     html, body {
-      width: ${width}px;
-      height: ${height}px;
+      width: ${safeWidth}px;
+      height: ${safeHeight}px;
       overflow: hidden;
-      background: ${opts.bg};
+      background: ${safeBg};
     }
     body > svg {
       display: block;
-      width: ${width}px;
-      height: ${height}px;
+      width: ${safeWidth}px;
+      height: ${safeHeight}px;
     }
   </style>
 </head>
