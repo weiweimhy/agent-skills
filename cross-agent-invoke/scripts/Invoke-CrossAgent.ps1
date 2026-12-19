@@ -279,6 +279,51 @@ function Find-AgentExecutable {
     }
 }
 
+function Resolve-ShimTargetWithinDir {
+    param(
+        [Parameter(Mandatory)][string]$BaseDir,
+        [Parameter(Mandatory)][string]$RawRelativePath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RawRelativePath)) { return $null }
+    if ($RawRelativePath -match '[\r\n\0%]') { return $null }
+    if ($RawRelativePath.Contains(':')) { return $null }
+    if ($RawRelativePath.StartsWith('\') -or $RawRelativePath.StartsWith('/')) { return $null }
+
+    $normalizedRel = $RawRelativePath -replace '/', '\'
+    if ([System.IO.Path]::IsPathRooted($normalizedRel)) { return $null }
+
+    $segments = @($normalizedRel -split '\\')
+    if ($segments -contains '..') { return $null }
+
+    $resolvedBase = [System.IO.Path]::GetFullPath((Resolve-Path -LiteralPath $BaseDir).Path).TrimEnd('\', '/')
+    $basePrefix = $resolvedBase + [System.IO.Path]::DirectorySeparatorChar
+    $pathComparison = if ($IsWindows) {
+        [System.StringComparison]::OrdinalIgnoreCase
+    } else {
+        [System.StringComparison]::Ordinal
+    }
+
+    $candidatePath = [System.IO.Path]::GetFullPath((Join-Path $resolvedBase $normalizedRel))
+    if (-not $candidatePath.StartsWith($basePrefix, $pathComparison)) { return $null }
+    if (-not (Test-Path -LiteralPath $candidatePath -PathType Leaf)) { return $null }
+
+    $resolvedCandidate = [System.IO.Path]::GetFullPath((Resolve-Path -LiteralPath $candidatePath).Path)
+    if (-not $resolvedCandidate.StartsWith($basePrefix, $pathComparison)) { return $null }
+
+    try {
+        $linkTarget = [System.IO.FileInfo]::new($resolvedCandidate).ResolveLinkTarget($true)
+        if ($null -ne $linkTarget) {
+            $resolvedLinkTarget = [System.IO.Path]::GetFullPath($linkTarget.FullName)
+            if (-not $resolvedLinkTarget.StartsWith($basePrefix, $pathComparison)) { return $null }
+        }
+    } catch {
+        return $null
+    }
+
+    return $resolvedCandidate
+}
+
 function Resolve-DirectLaunchSpec {
     param([Parameter(Mandatory)][string]$Executable)
 
@@ -293,66 +338,77 @@ function Resolve-DirectLaunchSpec {
 
     $dir = Split-Path -Path $Executable -Parent
     $baseName = [System.IO.Path]::GetFileNameWithoutExtension($Executable)
+    $excludedShimExes = @("node.exe", "cmd.exe", "powershell.exe", "pwsh.exe")
 
     # 1) Prefer sibling native .exe with the same basename (e.g. agy.exe beside agy.cmd).
-    $siblingExe = Join-Path $dir "$baseName.exe"
-    if (Test-Path -LiteralPath $siblingExe -PathType Leaf) {
-        return [PSCustomObject]@{
-            FileName   = (Resolve-Path -LiteralPath $siblingExe).Path
-            PrefixArgs = @()
-            Unwrapped  = $true
+    $siblingExe = Resolve-ShimTargetWithinDir -BaseDir $dir -RawRelativePath "$baseName.exe"
+    if ($siblingExe) {
+        $siblingLeaf = [System.IO.Path]::GetFileName($siblingExe).ToLowerInvariant()
+        if ($siblingLeaf -notin $excludedShimExes) {
+            return [PSCustomObject]@{
+                FileName   = $siblingExe
+                PrefixArgs = @()
+                Unwrapped  = $true
+            }
         }
     }
 
     # 2) Unwrap standard npm/node or .exe batch shims without ever invoking cmd.exe.
     $content = Get-Content -LiteralPath $Executable -Raw -Encoding utf8 -ErrorAction Stop
 
-    $jsMatch = [regex]::Match(
+    $jsMatches = [regex]::Matches(
         $content,
         '"(?:%~dp0|%dp0%)[\\/]*([^"\r\n]+\.(?:js|mjs|cjs))"',
         [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
     )
-    if ($jsMatch.Success) {
-        $relScript = $jsMatch.Groups[1].Value -replace '/', '\'
-        $candidateScript = Join-Path $dir $relScript
-        if (Test-Path -LiteralPath $candidateScript -PathType Leaf) {
-            $resolvedScript = (Resolve-Path -LiteralPath $candidateScript).Path
-            $siblingNode = Join-Path $dir "node.exe"
-            $nodeExe = $null
-            if (Test-Path -LiteralPath $siblingNode -PathType Leaf) {
-                $nodeExe = (Resolve-Path -LiteralPath $siblingNode).Path
-            } else {
-                $nodeCmd = Get-Command -Name "node" -All -CommandType Application -ErrorAction SilentlyContinue |
-                    Where-Object {
-                        -not [string]::IsNullOrWhiteSpace($_.Source) -and
-                        ([System.IO.Path]::GetExtension($_.Source).ToLowerInvariant() -notin @(".cmd", ".bat"))
-                    } |
-                    Select-Object -First 1
-                if ($nodeCmd) {
-                    $nodeExe = $nodeCmd.Source
-                }
+    foreach ($jm in $jsMatches) {
+        $resolvedScript = Resolve-ShimTargetWithinDir -BaseDir $dir -RawRelativePath $jm.Groups[1].Value
+        if (-not $resolvedScript) { continue }
+        $siblingNode = Resolve-ShimTargetWithinDir -BaseDir $dir -RawRelativePath "node.exe"
+        $nodeExe = $null
+        if ($siblingNode) {
+            $nodeExe = $siblingNode
+        } else {
+            $nodeCmd = Get-Command -Name "node" -All -CommandType Application -ErrorAction SilentlyContinue |
+                Where-Object {
+                    -not [string]::IsNullOrWhiteSpace($_.Source) -and
+                    ([System.IO.Path]::GetExtension($_.Source).ToLowerInvariant() -notin @(".cmd", ".bat"))
+                } |
+                Select-Object -First 1
+            if ($nodeCmd) {
+                $nodeExe = $nodeCmd.Source
             }
-            if ($nodeExe) {
-                return [PSCustomObject]@{
-                    FileName   = $nodeExe
-                    PrefixArgs = @($resolvedScript)
-                    Unwrapped  = $true
-                }
+        }
+        if ($nodeExe) {
+            return [PSCustomObject]@{
+                FileName   = $nodeExe
+                PrefixArgs = @($resolvedScript)
+                Unwrapped  = $true
             }
         }
     }
 
-    $exeMatch = [regex]::Match(
-        $content,
-        '"(?:%~dp0|%dp0%)[\\/]*([^"\r\n]+\.exe)"',
-        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-    )
-    if ($exeMatch.Success) {
-        $relExe = $exeMatch.Groups[1].Value -replace '/', '\'
-        $candidateExe = Join-Path $dir $relExe
-        if (Test-Path -LiteralPath $candidateExe -PathType Leaf) {
+    # Only match .exe targets on actual execution lines (ignore comments, IF/IF EXIST guards, and SET assignments)
+    # and explicitly exclude generic runtimes/shells (node.exe, cmd.exe, powershell.exe, pwsh.exe).
+    foreach ($line in ($content -split '\r?\n')) {
+        $stmt = $line.Trim().TrimStart('@').TrimStart()
+        if ([string]::IsNullOrWhiteSpace($stmt)) { continue }
+        if ($stmt -match '^(?:REM(?:\s|$)|::)') { continue }
+        if ($stmt -match '^(?:\)\s*)?(?:ELSE\s+)?IF\b') { continue }
+        if ($stmt -match '^SET\b') { continue }
+
+        $exeMatches = [regex]::Matches(
+            $stmt,
+            '"(?:%~dp0|%dp0%)[\\/]*([^"\r\n]+\.exe)"',
+            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+        )
+        foreach ($em in $exeMatches) {
+            $resolvedExe = Resolve-ShimTargetWithinDir -BaseDir $dir -RawRelativePath $em.Groups[1].Value
+            if (-not $resolvedExe) { continue }
+            $exeLeaf = [System.IO.Path]::GetFileName($resolvedExe).ToLowerInvariant()
+            if ($exeLeaf -in $excludedShimExes) { continue }
             return [PSCustomObject]@{
-                FileName   = (Resolve-Path -LiteralPath $candidateExe).Path
+                FileName   = $resolvedExe
                 PrefixArgs = @()
                 Unwrapped  = $true
             }
@@ -601,14 +657,33 @@ if (-not [string]::IsNullOrWhiteSpace($SessionId) -and ($SessionId -match '[\r\n
 }
 
 if ($Mode -eq "read-only" -and $ExtraArgs.Count -gt 0) {
-    $forbiddenReadOnlyFlags = @(
-        "--sandbox", "--full-auto", "--dangerously-bypass-approvals-and-sandbox",
-        "--dangerously-skip-permissions", "--permission-mode", "--mode"
+    $forbiddenReadOnlyLongFlags = @(
+        "--sandbox",
+        "--full-auto",
+        "--approve-for-me",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+        "--trust",
+        "--config",
+        "--profile",
+        "--add-dir",
+        "--mode",
+        "--permission-mode",
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--settings"
     )
+    $forbiddenReadOnlyShortFlags = @("-s", "-c", "-p")
     foreach ($ea in $ExtraArgs) {
         $eaLower = ($ea -as [string] ?? "").Trim().ToLowerInvariant()
-        foreach ($flag in $forbiddenReadOnlyFlags) {
+        foreach ($flag in $forbiddenReadOnlyLongFlags) {
             if ($eaLower -eq $flag -or $eaLower.StartsWith("$flag=")) {
+                throw "Read-only sandbox override blocked in -ExtraArgs: '$ea' is not allowed when -Mode is 'read-only'."
+            }
+        }
+        foreach ($shortFlag in $forbiddenReadOnlyShortFlags) {
+            # Matches exact (-s), equals (-s=workspace-write), and attached (-sworkspace-write); never matches --* long options.
+            if ($eaLower -eq $shortFlag -or $eaLower.StartsWith("$shortFlag=") -or $eaLower.StartsWith($shortFlag)) {
                 throw "Read-only sandbox override blocked in -ExtraArgs: '$ea' is not allowed when -Mode is 'read-only'."
             }
         }

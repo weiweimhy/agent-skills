@@ -325,6 +325,245 @@ SET dp0=%~dp0
         }
     }
 
+    Assert-Test "P1-New-1: read-only mode blocks short (-s/-c/-p) and equivalent escalation flags in -ExtraArgs" {
+        $runnerScript = Join-Path $tempRoot "run-extra-args-cases.ps1"
+        $runnerCode = @'
+param(
+    [Parameter(Mandatory)][string]$TargetScript,
+    [Parameter(Mandatory)][string]$WorkDir
+)
+$ErrorActionPreference = "Stop"
+
+$blockedCases = @(
+    ,@("--sandbox", "workspace-write")
+    ,@("--sandbox=workspace-write")
+    ,@("-s", "workspace-write")
+    ,@("-s=workspace-write")
+    ,@("-sworkspace-write")
+    ,@("--full-auto")
+    ,@("--approve-for-me")
+    ,@("--dangerously-bypass-approvals-and-sandbox")
+    ,@("--dangerously-bypass-hook-trust")
+    ,@("--trust")
+    ,@("--config", 'sandbox_mode="danger-full-access"')
+    ,@("--config=sandbox_mode=danger-full-access")
+    ,@("-c", 'sandbox_mode="danger-full-access"')
+    ,@("-c=sandbox_mode=danger-full-access")
+    ,@("-csandbox_mode=danger-full-access")
+    ,@("--profile", "dev")
+    ,@("--profile=dev")
+    ,@("-p", "dev")
+    ,@("-p=dev")
+    ,@("-pdev")
+    ,@("--add-dir", ".")
+    ,@("--add-dir=.")
+    ,@("--mode", "accept-edits")
+    ,@("--mode=accept-edits")
+    ,@("--permission-mode", "acceptEdits")
+    ,@("--permission-mode=acceptEdits")
+    ,@("--dangerously-skip-permissions")
+    ,@("--allow-dangerously-skip-permissions")
+    ,@("--settings", "custom.json")
+    ,@("--settings=custom.json")
+)
+
+foreach ($extra in $blockedCases) {
+    $blocked = $false
+    try {
+        $null = & $TargetScript -Target codex -Caller antigravity -Mode read-only `
+            -WorkingDir $WorkDir -Prompt "hello" -ExtraArgs $extra -DryRun
+    } catch {
+        if ($_.Exception.Message -match "Read-only sandbox override blocked") {
+            $blocked = $true
+        } else {
+            throw "Unexpected error for [$($extra -join ' ')]: $($_.Exception.Message)"
+        }
+    }
+    if (-not $blocked) {
+        throw "Expected ExtraArgs [$($extra -join ' ')] to be blocked in read-only mode"
+    }
+}
+
+# Verify benign flag in -ExtraArgs is still allowed in read-only mode
+$dryOut = & $TargetScript -Target codex -Caller antigravity -Mode read-only `
+    -WorkingDir $WorkDir -Prompt "hello" -ExtraArgs @("--color", "never") -DryRun -AsJson
+$dryObj = $dryOut | ConvertFrom-Json
+if (-not $dryObj.DryRun) {
+    throw "Expected benign -ExtraArgs @('--color', 'never') to succeed in DryRun"
+}
+'@
+        Set-Content -LiteralPath $runnerScript -Value $runnerCode -Encoding utf8NoBOM
+
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = (Get-Process -Id $PID).Path
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+        $psi.ArgumentList.Add("-NoProfile")
+        $psi.ArgumentList.Add("-File")
+        $psi.ArgumentList.Add($runnerScript)
+        $psi.ArgumentList.Add("-TargetScript")
+        $psi.ArgumentList.Add($scriptPath)
+        $psi.ArgumentList.Add("-WorkDir")
+        $psi.ArgumentList.Add($tempRoot)
+
+        foreach ($k in @(
+            "CROSS_AGENT_DEPTH", "CROSS_AGENT_MAX_DEPTH", "CROSS_AGENT_CHAIN",
+            "CROSS_AGENT_CALLER", "CROSS_AGENT_MODE", "ROADMAP_RUNNER_ACTIVE",
+            "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_AGENT",
+            "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_MANAGED_BY_NPM",
+            "WORKBUDDY_SESSION_ID", "CODEBUDDY_SESSION_ID", "WORKBUDDY_HOME",
+            "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+            "CROSS_AGENT_CODEX_BIN", "CROSS_AGENT_ANTIGRAVITY_BIN",
+            "CROSS_AGENT_WORKBUDDY_BIN", "CROSS_AGENT_CLAUDE_BIN"
+        )) {
+            [void]$psi.Environment.Remove($k)
+        }
+        $psi.Environment["CROSS_AGENT_CODEX_BIN"] = $fakeCodex
+
+        $proc = [System.Diagnostics.Process]::new()
+        $proc.StartInfo = $psi
+        try {
+            [void]$proc.Start()
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(15000)) {
+                try { $proc.Kill($true) } catch {}
+                throw "ExtraArgs regression runner timed out"
+            }
+            if ($proc.ExitCode -ne 0) {
+                throw "ExtraArgs regression runner failed (exit $($proc.ExitCode)): $($errTask.Result)"
+            }
+        } finally {
+            $proc.Dispose()
+        }
+    }
+
+    Assert-Test "P1-New-2: .cmd shim unwrapping blocks path traversal (..\outside.exe, ..\mock-cli.js, %VAR%, drive prefix)" {
+        $subDir = Join-Path $tempRoot "sub"
+        $sub2Dir = Join-Path $tempRoot "sub2"
+        New-Item -ItemType Directory -Force -Path $subDir, $sub2Dir | Out-Null
+
+        $outsideExe = Join-Path $tempRoot "outside.exe"
+        $sub2Exe = Join-Path $sub2Dir "evil.exe"
+        Set-Content -LiteralPath $outsideExe -Value "placeholder" -Encoding ascii
+        Set-Content -LiteralPath $sub2Exe -Value "placeholder" -Encoding ascii
+
+        $evilCmds = @(
+            @{ Name = "evil-traversal.cmd"; Content = "@echo off`r`n`"%~dp0\..\outside.exe`" %*" },
+            @{ Name = "evil-sibling-prefix.cmd"; Content = "@echo off`r`n`"%~dp0\..\sub2\evil.exe`" %*" },
+            @{ Name = "evil-js-traversal.cmd"; Content = "@echo off`r`n`"node`" `"%~dp0\..\mock-cli.js`" %*" },
+            @{ Name = "evil-env-var.cmd"; Content = "@echo off`r`n`"%~dp0\%TEMP%\outside.exe`" %*" },
+            @{ Name = "evil-drive.cmd"; Content = "@echo off`r`n`"%~dp0\C:\Windows\System32\cmd.exe`" %*" }
+        )
+
+        foreach ($item in $evilCmds) {
+            $cmdFile = Join-Path $subDir $item.Name
+            Set-Content -LiteralPath $cmdFile -Value $item.Content -Encoding ascii
+            $res = Invoke-CrossAgentIsolated -ScriptArgs @(
+                "-Target", "antigravity", "-Caller", "codex", "-WorkingDir", $tempRoot,
+                "-Prompt", "hello", "-DryRun"
+            ) -EnvOverrides @{
+                CROSS_AGENT_ANTIGRAVITY_BIN = $cmdFile
+            }
+            if ($res.ExitCode -eq 0) {
+                throw "Expected traversal/unsafe shim '$($item.Name)' to be blocked, got stdout: $($res.StdOut)"
+            }
+            if ($res.StdErr -notmatch "Refusing to execute batch wrapper") {
+                throw "Unexpected error for '$($item.Name)': $($res.StdErr)"
+            }
+        }
+    }
+
+    Assert-Test "P1-New-2: npm shim with IF EXIST %dp0%\node.exe and no JS match fails closed; valid exe execution line still unwraps" {
+        $shimDir = Join-Path $tempRoot "shim-node"
+        $binDir = Join-Path $shimDir "bin"
+        New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+
+        $fakeNode = Join-Path $shimDir "node.exe"
+        $noExtCli = Join-Path $shimDir "cli"
+        $validToolExe = Join-Path $binDir "real-tool.exe"
+        Set-Content -LiteralPath $fakeNode -Value "placeholder" -Encoding ascii
+        Set-Content -LiteralPath $noExtCli -Value "placeholder" -Encoding ascii
+        Set-Content -LiteralPath $validToolExe -Value "placeholder" -Encoding ascii
+
+        $npmNoExtCmd = Join-Path $shimDir "npm-noext.cmd"
+        $npmNoExtCode = @"
+@ECHO off
+SET dp0=%~dp0
+IF EXIST "%dp0%\node.exe" (
+  SET "_prog=%dp0%\node.exe"
+) ELSE (
+  SET "_prog=node"
+)
+"%_prog%" "%dp0%\cli" %*
+"@
+        Set-Content -LiteralPath $npmNoExtCmd -Value $npmNoExtCode -Encoding ascii
+
+        $npmDirectNodeCmd = Join-Path $shimDir "npm-direct-node.cmd"
+        $npmDirectNodeCode = @"
+@IF EXIST "%~dp0\node.exe" (
+  "%~dp0\node.exe" "%~dp0\cli" %*
+) ELSE (
+  node "%~dp0\cli" %*
+)
+"@
+        Set-Content -LiteralPath $npmDirectNodeCmd -Value $npmDirectNodeCode -Encoding ascii
+
+        $ifExistOnlyCmd = Join-Path $shimDir "if-exist-only.cmd"
+        $ifExistOnlyCode = @"
+@ECHO off
+SET dp0=%~dp0
+IF EXIST "%dp0%\bin\real-tool.exe" (
+  echo found
+)
+"@
+        Set-Content -LiteralPath $ifExistOnlyCmd -Value $ifExistOnlyCode -Encoding ascii
+
+        foreach ($blockedCmd in @($npmNoExtCmd, $npmDirectNodeCmd, $ifExistOnlyCmd)) {
+            $res = Invoke-CrossAgentIsolated -ScriptArgs @(
+                "-Target", "antigravity", "-Caller", "codex", "-WorkingDir", $tempRoot,
+                "-Prompt", "hello", "-DryRun"
+            ) -EnvOverrides @{
+                CROSS_AGENT_ANTIGRAVITY_BIN = $blockedCmd
+            }
+            if ($res.ExitCode -eq 0) {
+                throw "Expected '$blockedCmd' to fail closed, got stdout: $($res.StdOut)"
+            }
+            if ($res.StdErr -notmatch "Refusing to execute batch wrapper") {
+                throw "Unexpected error for '$blockedCmd': $($res.StdErr)"
+            }
+        }
+
+        $validExeCmd = Join-Path $shimDir "valid-exe-shim.cmd"
+        $validExeCode = @"
+@ECHO off
+SET dp0=%~dp0
+IF EXIST "%dp0%\node.exe" (
+  REM ignore node.exe check
+)
+"%dp0%\bin\real-tool.exe" %*
+"@
+        Set-Content -LiteralPath $validExeCmd -Value $validExeCode -Encoding ascii
+
+        $okRes = Invoke-CrossAgentIsolated -ScriptArgs @(
+            "-Target", "antigravity", "-Caller", "codex", "-WorkingDir", $tempRoot,
+            "-Prompt", "hello", "-DryRun", "-AsJson"
+        ) -EnvOverrides @{
+            CROSS_AGENT_ANTIGRAVITY_BIN = $validExeCmd
+        }
+        if ($okRes.ExitCode -ne 0) {
+            throw "Expected valid exe shim to unwrap cleanly: $($okRes.StdErr)"
+        }
+        $dryObj = $okRes.StdOut | ConvertFrom-Json
+        $expectedToolPath = (Resolve-Path -LiteralPath $validToolExe).Path
+        if ($dryObj.LaunchFileName -ne $expectedToolPath) {
+            throw "Expected LaunchFileName '$expectedToolPath', got '$($dryObj.LaunchFileName)'"
+        }
+    }
+
     Assert-Test "P1-1: -Effort rejects arbitrary injected values outside ValidateSet" {
         $res = Invoke-CrossAgentIsolated -ScriptArgs @(
             "-Target", "antigravity", "-Caller", "codex", "-Effort", 'high";evil=1',
