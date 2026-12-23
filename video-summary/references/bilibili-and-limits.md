@@ -1,61 +1,68 @@
-# B站高清解析、双宿主限制与总结参考
+# B站零登录解析、低摩擦鉴权、双宿主能力路由与总结参考
 
-## 1. Windows Edge / Chrome Cookie 加密与 B站高清鉴权
+## 1. B站零登录边界与低摩擦下载生态
 
-B站从 720P/1080P 起要求登录态，1080P 高码率 / 1080P60 / 4K 需要大会员 Cookie，且高清流采用音视频分离的 DASH 格式（需要 `ffmpeg` 合流）；B站 AI 字幕同样通常需要已登录会话。
+### 默认零登录能力（内置纯标准库引擎，无需登录、无需 `BBDown`）
 
-Windows 平台下 Chrome 与 Edge 127+ 启用了 **App-Bound Encryption (ABE)**，因此直接执行 `yt-dlp --cookies-from-browser edge` 或 `chrome` 常出现无法解密 Cookie 数据库的问题。推荐按以下顺序处理：
+经实测，对于 **公开 UGC 投稿**（普通 UP 主视频，支持完整 URL、裸 `BV` 号与 `b23.tv`/`bili2233.cn` 短链），脚本内置引擎无需任何 Cookie 或第三方下载器即可直接获取：
 
-1. **B站高清首选：`BBDown`（按需安装，不入技能库）**
-   - 仅在真正需要 B站高清流或受限 AI 字幕、且本机未检测到 `BBDown` 时，向用户说明并询问是否安装：
+1. **人工 CC 字幕与官方 AI 字幕（`ai-zh` / `ai-en` 等）**：通过 `GET https://api.bilibili.com/x/v2/dm/view?type=1&oid={cid}&pid={aid}` 直接拿到带有效 `auth_key` 的字幕 JSON 链接（比 `/x/player/wbi/v2` 在匿名态更完整）。
+2. **完整全长 1080P30 视频 + 192kbps 音频**：通过 `GET https://api.bilibili.com/x/player/playurl?...&qn=120&fnval=4048&fourk=1&try_look=1&gaia_source=pre-load` 获取 DASH 流，强制附带 `Referer: https://www.bilibili.com/`，在 `[baseUrl] + backupUrl` 中**优先选择官方 `upos-*.bilivideo.com` 节点**避开慢速/不稳定的 PCDN/MCDN（`mcdn.bilivideo.cn`、`mountaintoys.cn`），最后用本地 `ffmpeg -c copy` 无损合流。
+3. **多 P 与播放列表防护**：B站多 P 可通过 `-p <页码>` 或 URL `?p=N` 精确选取分 P；`yt-dlp` 默认附加 `--no-playlist` 防整单误拉（需整单请显式传 `--allow-playlist`）。
 
-     ```powershell
-     scoop install bbdown
-     # 或 winget install nilaoda.BBDown
-     ```
+### 真正仍需登录态的边界与低摩擦方案
 
-   - 安装后在本机执行一次扫码登录：
+仅当目标属于以下范围时才需要登录态：
+- **超高规格**：1080P 高码率（`112`）、1080P60（`116`）、4K（`120`）、HDR/杜比/8K、Hi-Res；
+- **受限内容**：PGC 番剧（免费集匿名锁 480P、会员集仅试看）、PUGV 付费课程、充电专属视频、B站官方 AI 摘要接口。
 
-     ```powershell
-     BBDown login
-     ```
+低摩擦登录与日常生态推荐（注意：Windows Edge/Chrome 127+ 启用了 **App-Bound Encryption (ABE)**，会拦截 `yt-dlp --cookies-from-browser edge/chrome`）：
 
-   - 登录态保存在本机用户目录，不进技能仓库；后续即可绕开 Edge ABE 稳定获取 1080P/4K DASH 与 AI 字幕。
-2. **通用方案：`yt-dlp` + 本机私有 `cookies.txt` 或 Firefox**
-   - Edge 插件方案：在 Edge 使用 *Get cookies.txt LOCALLY* 导出 B站/YouTube 的 Netscape 格式 `cookies.txt` 到本机私有目录，并通过 `--cookies "<file>"` 或用户环境变量 `VIDEO_SUMMARY_COOKIES` 传入。
-   - Firefox 方案：Windows 上 Firefox 不受 Chromium ABE 限制，登录 B站后可直接使用 `--cookies-from-browser firefox`。
-   - **安全边界**：绝不把 `cookies.txt`、`SESSDATA` 或 `BBDown.data` 提交到任何 Git 仓库，也不在对话/日志中明文回显 Cookie 值。
+| 场景 | 推荐工具 / 方案 | 说明 |
+| --- | --- | --- |
+| **CLI 自动化（4K / 番剧 / YouTube 全站）** | **`yt-dlp`** + Firefox 登录一次 (`--cookies-from-browser firefox`) 或 Edge 扩展导出的 `cookies.txt` (`--cookies` / `VIDEO_SUMMARY_COOKIES`) | Firefox 不受 Chromium ABE 限制，一次登录长期复用；脚本检测到 `--cookies` 或 `--cookies-from-browser` 且已装 `yt-dlp` 时自动走 `yt-dlp` |
+| **浏览器日常人工随手下载（零额外登录）** | Edge + Tampermonkey + **`the1812/Bilibili-Evolved`** | 直接复用网页登录态，网页能看 4K 就能下 4K |
+| **桌面批量 GUI（含弹幕/字幕/MCP）** | **`ScottSloan/Bili23-Downloader`** | 活跃维护的开源跨平台 GUI，支持扫码/粘贴 Cookie 登录与内置 MCP Server |
+| **历史遗留 CLI（不再默认推荐）** | `nilaoda/BBDown`（已于 2026-05 归档） | 停更且无自动续期，未登录退化 480P；仅保留 `--engine bbdown` 兼容已安装用户。若偏爱 BBDown 交互且需自动续期，可关注社区分支 `KaiHuaDou/BBDownNext`（带 `refresh_token` 续期，体量较小） |
 
-## 2. Codex 与 Antigravity 双宿主体积限制
+- **安全边界**：绝不把 `cookies.txt`、`SESSDATA` 提交到任何 Git 仓库，也不在对话/日志中明文回显 Cookie 值。
 
-| 媒体类型 | Codex | Antigravity | 脚本自动应对策略 |
-| --- | --- | --- | --- |
-| 视频文件 | 支持 > 20 MB | 上限 20 MB | `compress` 子命令按 `fps=1, scale=720:-2, libx264, crf 30, veryfast, ac 1, 32k` 压缩；若单文件仍 > `18 MB`，按估算码率自动切分为 `ai_small_part_001.mp4`...（Codex 可设 `--max-mb 0`） |
-| 文本 / 字幕 / 转写稿 | 支持 > 1 MB | 上限 1 MB | `fetch`、`split-text`、`asr` 均在完整时间戳/行边界自动切分（默认 `--max-text-kb 800` 适配上传上限；若希望直接用 `read_file` 逐块读取可设 `--max-text-kb 40`） |
-| 高清代码 / PPT / UI 小字 | 原画帧更清晰 | 原画帧更清晰且体积小 | `keyframes` 默认保持原始分辨率（1080P/4K，`--max-width 0`），按字幕定位的时间戳精确截单帧（每张约 150~400 KB），避免 720p 压制发糊 |
+## 2. Antigravity 与 Codex 双宿主能力与体积路由
 
-## 3. CPU 友好的本地 ASR 兜底
+| 宿主 / 入口 | 真实能力边界 | 推荐解析策略 |
+| --- | --- | --- |
+| **Antigravity Agent（原生 `read_file`）** | 单文件上限 **100 MB**；文本按行分窗（每次 800 行 / 46 KB）；视频原生支持 `VideoOptions`（`frames` / `audio` / `transcript` + 自定义 `FPS` 与时间窗）；音频原生支持 `AudioOptions`（单窗最长 30 分钟） | 优先 Tier 1 零登录字幕；无字幕且文件 ≤ 100 MB 时直接 `download --mode audio` 拉 192k 音轨并用 `read_file` 读音频层，不必强装 `faster-whisper` 或强压 18 MB；代码/PPT 细节再辅以 Tier 2 原画关键帧（**每轮 ≤ 4 张分批读图**） |
+| **Codex CLI** | 无原生 MP4/音频读入能力，擅长读文本与图片 | 固定走 **Tier 1 字幕 / 本地 ASR 文本 + Tier 2 `keyframes` 原画关键帧**（同样遵守每轮 ≤ 4 张分批读图）；不要依赖整段压缩 MP4 |
+| **UI 手动附件 / 旧版受限宿主** | 聊天附件常见限制：视频 ≤ 20 MB、文本 ≤ 1 MB | 使用 `split-text --max-text-kb 800` 按时间戳边界切分文本，或 `compress --max-mb 18` 压制并自动切分为 `*_part_001.mp4`...（`yuv420p`、不放大竖屏） |
 
-若本机无 NVIDIA CUDA（例如 AMD 显卡或纯 CPU），无字幕视频的语音转写建议优先用 CPU `int8` 量化：
+## 3. 本地视频入口、ASR 兜底与缓存清理
 
-```powershell
-pip install faster-whisper
-python "<skill-dir>/scripts/video_pipeline.py" asr --input "<AUDIO_FILE>" --model small --device cpu --compute-type int8
-```
+- **本地视频探测与内嵌字幕提取**：
+  - 使用 `probe --input "<LOCAL_VIDEO>"` 查看分辨率、像素格式、音轨与内嵌字幕流；
+  - 若 MKV/MP4 内含文本字幕（SRT/VTT/ASS/mov_text），加 `--extract-sub` 直接无损拷贝导出并转为带时间戳 Markdown。
+- **CPU 友好的本地 ASR 兜底（无字幕且需独立逐字稿时）**：
 
-- `base` 速度最快，`small` 对中文技术术语和混合英文术语（如 Agent、MCP、Prompt）准确率更稳。
-- 仅在无原生字幕且用户确实需要逐字稿时才触发，不静默执行 `pip install`。
+  ```powershell
+  pip install faster-whisper
+  python "<skill-dir>/scripts/video_pipeline.py" asr --input "<AUDIO_FILE>" --model small --device cpu --compute-type int8
+  ```
+
+  - `--language` 默认留空（自动检测语言，避免把英文教程误转中文），需锁语言时显式传 `--language zh` 或 `--language en`；可用 `--initial-prompt "Agent, MCP, Prompt, TypeScript"` 提升中英混讲术语准确率。
+  - 若国内网络下载 HuggingFace 模型失败，可先配置 `HF_ENDPOINT=https://hf-mirror.com` 或将 `--model` 指向已下载的本地模型目录。
+  - 运行 `doctor` 可顺带查看当前 Python 版本、CUDA 检测与 `ffmpeg_whisper_filter` 状态；脚本严禁静默安装任何依赖。
+- **临时缓存治理**：
+  - 所有默认下载、抽帧与压缩产物均落在系统临时目录 `video-summary` 下，不污染项目仓；定期用 `clean --older-than-days 7 --dry-run` 预览并清理过期大文件。
 
 ## 4. AI 使用类视频推荐总结模板
 
-对话输出默认采用以下结构；用户确认沉淀到提笔书时，再交由 `tibishu-notes` 补齐标准 Blog front matter 并运行 `Validate-TibishuNote.ps1`：
+对话输出默认采用以下结构；用户确认沉淀到提笔书时，先读笔记库根 `AGENTS.md`，再交由 `tibishu-notes` 补齐标准 Blog front matter 并运行 `Validate-TibishuNote.ps1`（严禁在永久笔记中写入 `%TEMP%` 临时关键帧路径）：
 
 ```markdown
 # <视频标题> - 要点总结
 
-- **来源**：<B站 / YouTube> | [原视频链接](<URL>)
+- **来源**：<B站 / YouTube / 本地视频> | [原视频链接](<URL>)
 - **UP 主 / 频道**：<作者> | **时长**：<MM:SS> | **发布日期**：<YYYY-MM-DD>
-- **证据来源**：<B站 AI 字幕 / yt-dlp 字幕 / 本地 ASR / 1080P 关键帧 N 张 / 压缩视频>
+- **证据来源**：<B站零登录 AI/CC 字幕 / yt-dlp 字幕 / 内嵌字幕 / 本地 ASR / 1080P 关键帧 N 张 / 原生视频音频层>
 
 ## 一句话核心结论
 
@@ -81,10 +88,7 @@ python "<skill-dir>/scripts/video_pipeline.py" asr --input "<AUDIO_FILE>" --mode
 
 ## 5. 调研参考（上游 GitHub 项目）
 
-本技能设计与脚本架构在实现前评估并参考了以下公开仓库的实践：
-
-- [Roxy-ljy/bilibili-video-summary-skill](https://github.com/Roxy-ljy/bilibili-video-summary-skill)：面向 Codex / Claude Code 的 B站与 YouTube 字幕采集和 JSON 交接思路。
-- [RookieCuzz/codex-bilibili-skills](https://github.com/RookieCuzz/codex-bilibili-skills)：将视频证据采集（字幕、ASR 兜底、按时间戳关键帧）与笔记写作解耦的设计模式。
-- [nilaoda/BBDown](https://github.com/nilaoda/BBDown)：B站 DASH 高清（1080P/4K）、AI 字幕与扫码登录 CLI 参考。
-- [JefferyHcool/BiliNote](https://github.com/JefferyHcool/BiliNote)：字幕时间戳对齐与关键帧辅助笔记生成的成熟产品思路。
-- [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp)：跨站点元数据、字幕与音视频流下载底座。
+- [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp)：跨站点元数据、字幕与音视频流下载底座（B站内置 `wbi/playurl + try_look=1`）。
+- [ScottSloan/Bili23-Downloader](https://github.com/ScottSloan/Bili23-Downloader)：活跃的开源 B站跨平台 GUI 下载器（含字幕/弹幕与内置 MCP Server）。
+- [the1812/Bilibili-Evolved](https://github.com/the1812/Bilibili-Evolved)：高活跃浏览器油猴脚本，复用网页态免额外登录。
+- [Roxy-ljy/bilibili-video-summary-skill](https://github.com/Roxy-ljy/bilibili-video-summary-skill) / [RookieCuzz/codex-bilibili-skills](https://github.com/RookieCuzz/codex-bilibili-skills) / [JefferyHcool/BiliNote](https://github.com/JefferyHcool/BiliNote)：字幕时间戳对齐与关键帧辅助总结思路。

@@ -24,7 +24,7 @@
 
 - `project-standards-init` - 按仓库事实初始化或刷新“赋能型项目基座”（精悍 `AGENTS.md`、按需 `DESIGN.md`/子目录 `AGENTS.md`/专题文档与快速验证闭环），内置多领域基座手册、前端视觉基座与 Android 模板。
 - `tibishu-notes` - 读写一体的个人笔记技能：分层只读检索、新建与整理、Blog front matter 与 markdownlint 确定性校验。
-- `video-summary` - 本地开源视频解析与总结工作流：支持 B站/YouTube 元数据与字幕提取、超 1 MB 文本自动分段、Antigravity 20 MB 视频压缩与切片、1080P 原画关键帧抽取，以及按需提示安装 `BBDown` 与提笔书入库衔接。
+- `video-summary` - 本地开源视频解析与总结工作流：内置 B站零登录直连引擎（公开 UGC 1080P30 + 192k 音频 + 人工 CC/官方 AI 字幕，UPOS 优先避 PCDN，支持裸 BV 号）并兼容 YouTube/本地视频，支持原画关键帧（每轮 ≤ 4 图）、兼容压制切片、`probe`/`clean`、多宿主能力路由与提笔书入库衔接。
 
 ## Specialized Game Client
 
