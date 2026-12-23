@@ -26,6 +26,11 @@
 - `tibishu-notes` - 读写一体的个人笔记技能：分层只读检索、新建与整理、Blog front matter 与 markdownlint 确定性校验。
 - `video-summary` - 本地开源视频解析与总结工作流：内置 B站零登录直连引擎（公开 UGC 1080P30 + 192k 音频 + 人工 CC/官方 AI 字幕，UPOS 优先避 PCDN，支持裸 BV 号）并兼容 YouTube/本地视频，支持原画关键帧（每轮 ≤ 4 图）、兼容压制切片、`probe`/`clean`、多宿主能力路由与提笔书入库衔接。
 
+## Video Production & Visual Storytelling
+
+- `ai-video-craft` - 面向技术科普、硬件造物与原理可视化的开放式 AI 视频主导演技能：遵循“唯一主导演 + 按镜头可组合工艺规则 + 共享底层设施”，约束默片空间因果、Diegetic 物理化、证据映射与视觉闭环，绝不锁死引擎或画风。
+- `video-drama` - 面向 AI 漫剧、悬疑微短剧与剧情短片的视频主导演技能：沉淀自双场景实证，覆盖 Character & Voice Bible、三态资产治理、180° 轴线与双向 OTS 调度、Blender 2.5D 与多参音画视频混合成本路由、帧长-字数配比及本地单卡分批重启防呆。
+
 ## Specialized Game Client
 
 - `unity-csharp` - Unity C# 生命周期、序列化与 Prefab/Scene 资产兼容性、热点性能与主线程边界。
