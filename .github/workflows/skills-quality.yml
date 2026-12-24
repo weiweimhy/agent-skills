@@ -43,6 +43,9 @@ jobs:
       - name: Check evaluator scoring and compatibility
         run: python -m unittest discover -s agent-evals/tests
 
+      - name: Check roadmap-runner linter, scope, and security tests
+        run: python -m unittest discover -s scripts -p "test_roadmap_runner_*.py"
+
   svg-craft-cross-platform:
     strategy:
       fail-fast: false

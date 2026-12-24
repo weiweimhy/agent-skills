@@ -71,6 +71,7 @@
 | 改动 UI / 页面样式 | `DESIGN.md`（或仓库已有设计文档） |
 | 改动某复杂子系统 / 子包 | 对应子目录 `AGENTS.md` |
 | 了解跨模块架构或数据流 | `docs/architecture.md`（仅当存在时） |
+| 规划或推进多阶段跨会话路线图 | `docs/Roadmap.md`（进度薄索引；模块设计与实现细则下沉其链接的 `docs/specs/`，复用已有入口且不预建空文档） |
 | 执行低频复杂流程（发版/迁移） | `.agents/skills/<name>/SKILL.md`（仅当存在时） |
 
 > 仅链接真实存在或本轮确已生成的文件；绝不预留悬空链接。
@@ -85,6 +86,7 @@
 | 带独立视觉体系的 Web/App | 根 `AGENTS.md` + `DESIGN.md`（或已有设计文档） | 工程与视觉正交分离，互不污染上下文 |
 | Monorepo / 多端 / 多子系统 | 根 `AGENTS.md` + 子目录 `AGENTS.md` | 子目录规则就近覆盖（如 `apps/web/AGENTS.md`、`pkg/storage/AGENTS.md`） |
 | 含复杂外部集成 / 架构决策 / 长流程 | 按需补 `docs/architecture.md`、`docs/api-and-data.md`、`docs/decisions/` 或项目 `.agents/skills/` | 仅在信息量真实超出根文件承载时创建 |
+| 确有长期多阶段跨会话规划的项目 | 按需在根 `AGENTS.md` 路由表登记 `docs/Roadmap.md` → `docs/specs/` 约定 | Roadmap 仅作进度薄索引，模块设计与实现任务下沉 `docs/specs/`；初始化时复用已有入口，小项目不强制生成或预建空文档 |
 
 ### 跨宿主单一事实源
 

@@ -1,22 +1,33 @@
 ---
 name: roadmap-runner
-description: Run multi-stage Roadmap automation in a Git or SVN repository by launching a fresh stateless agy CLI worker per stage, supporting specific Roadmap files in multi-roadmap projects, module-level scope isolation over dirty workspaces, deterministic verification and sensitive-file gates, and safe local commits (Git) or no-commit progression (SVN); also list, lint, audit, or adapt any Roadmap document to match the roadmap-runner contract. Use when the user asks to auto-advance a project or module Roadmap, target a specific Roadmap file, run stages in a Git or SVN workspace with unrelated uncommitted changes, or check/fix/format a Roadmap for roadmap-runner compatibility.
+description: Draft, create, write, restructure, or split a persistent project Roadmap into a thin index and linked module/stage specs (excluding ad-hoc chat plans); list, lint, audit, or adapt any Roadmap document to match the roadmap-runner contract; or run multi-stage Roadmap automation in a Git or SVN repository via fresh stateless agy CLI workers with scope isolation, deterministic gates, and safe local commits (Git) or no-commit progression (SVN). Use when asked to author or split a persistent Roadmap, check/fix a Roadmap for compatibility, or auto-advance Roadmap stages.
 ---
 
-# Roadmap Runner（Antigravity 自动推进器）
+# Roadmap Runner（Roadmap 编写、体检与自动推进）
 
-通过外部 Python 编排脚本逐阶段拉起全新无状态 `agy` 进程，基于磁盘交接文档与确定性门禁自动推进指定 Roadmap 文档；原生支持 **Git 与 SVN**、**大型项目多 Roadmap 指定与交接隔离**，以及**工作区含无关未提交改动时的独立模块作用域隔离**；同时内置列表扫描（`--list-roadmaps`）与静态体检（`--lint`）。多 Roadmap、SVN 与作用域进阶说明见 [references/multi-roadmap-and-vcs.md](references/multi-roadmap-and-vcs.md)。
+覆盖持久化 Roadmap 的全生命周期：**薄索引 + `specs/` 分层起草**、多文档发现与 `--lint` 静态体检，以及基于外部 Python 编排脚本与独立无状态 `agy` 进程的多阶段自动推进（原生支持 **Git/SVN**、**多 Roadmap 交接隔离**与**模块作用域隔离**）。进阶说明见 [references/multi-roadmap-and-vcs.md](references/multi-roadmap-and-vcs.md)。
 
 ## 防递归硬规则（最高优先级）
 
 - 若当前进程环境变量 `ROADMAP_RUNNER_ACTIVE=1`，**严禁**执行本 Skill 或再次启动 `run_roadmap.py`，必须直接按单阶段 Worker 指令完成当前阶段任务。
 
-## 执行模式路由（按用户意图二选一）
+## 执行模式路由（按用户意图三选一）
 
-- **模式 A（Roadmap 发现 / 体检 / 适配修复）**：当用户要求列出项目内多份 Roadmap、检查、审查或改造某个 Roadmap 以适配自动推进时执行，**严禁**顺手启动多阶段自动推进。
+- **模式 0（起草 / 分层拆分）**：当用户要求起草、新建、落盘或拆分重构持久化 Roadmap 时执行（普通临时对话计划不触发）；**只负责落盘文档，严禁顺手启动自动推进或自动提交**。
+- **模式 A（发现 / 体检 / 适配修复）**：当用户要求列出多份 Roadmap、检查、审查或改造现有 Roadmap 以适配自动推进时执行，**严禁**顺手启动多阶段自动推进。
 - **模式 B（多阶段自动推进）**：当用户明确要求开始自动推进、执行多个阶段或无人值守跑指定 Roadmap 时执行，**严禁**把多阶段代码改动拉回主会话亲自执行。
 
 ---
+
+## 模式 0：Roadmap 起草与分层拆分
+
+遵循**「按需建 Roadmap，建后必分层；按内容拆 Spec，不按数量凑文件」**（规划可完整，落盘必分层）：
+
+1. **职责边界与模板**：参考 `templates/roadmap_template.md` 与 `templates/spec_template.md` 落盘，优先复用已有文档：
+   - `Roadmap.md`（薄索引）：仅列总目标、头部契约、阶段 ID/状态/依赖、`Spec:` 链接、验收入口与下一步；**严禁在主文件堆砌模块设计、接口细则或长篇实现步骤**。
+   - `specs/*.md`（细化文档）：承载范围与非目标、设计决策、接口/数据、实现步骤与测试验收细则；**允许多个阶段共用同一模块 Spec**，绝不机械一阶段一文件或建空壳 Spec。
+   - `architecture.md` / `handoff/`：确有跨模块契约再建 `architecture.md`；`handoff/` 留待真实交接生成，**不提前建空目录/空壳**。
+2. **落盘自检**：写完后执行只读 `--lint` 核验格式与链接（0 Error），再汇报清单与下一步，不自动推进。
 
 ## 模式 A：Roadmap 发现、体检与适配修复
 
@@ -103,5 +114,5 @@ python "<skill-root>\scripts\run_roadmap.py" `
 
 ## 内置资源
 
-- Schema：`schemas/stage_result.schema.json` | 模板：`templates/stage_prompt.md`、`templates/handoff_template.md`
+- Schema：`schemas/stage_result.schema.json` | 模板：`templates/roadmap_template.md`、`templates/spec_template.md`、`templates/stage_prompt.md`、`templates/handoff_template.md`
 - 编排脚本：`scripts/run_roadmap.py` | 进阶参考：`references/multi-roadmap-and-vcs.md`
