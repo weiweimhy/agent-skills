@@ -2,7 +2,7 @@
 
 - 日期：YYYY-MM-DD
 - 状态：DONE | BLOCKED
-- 关联阶段：Roadmap.md#<stage-id>
+- 关联阶段：<roadmap-path>#<stage-id>
 
 ## 1. 本阶段结果摘要
 

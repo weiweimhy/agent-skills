@@ -9,6 +9,7 @@ import dataclasses
 import datetime
 import errno
 import fnmatch
+import hashlib
 import json
 import locale
 import os
@@ -22,6 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -39,11 +41,36 @@ TRANSIENT_JITTER_MAX_SECONDS = 15
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 MODES = ("accept-edits", "auto", "plan")
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+VCS_TYPES = ("auto", "git", "svn")
 DURATION_PART_RE = re.compile(r"(\d+)\s*([hms])", re.IGNORECASE)
 DURATION_FULL_RE = re.compile(r"^(?:\d+\s*[hms]\s*)+$", re.IGNORECASE)
 DURATION_UNIT_SECONDS = {"h": 3600, "m": 60, "s": 1}
+UNVERSIONED_OUT_OF_SCOPE_DIR_CAP = 5000
+DISCOVERY_SKIP_DIRS = frozenset({
+    ".git",
+    ".svn",
+    ".hg",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    "target",
+    "Library",
+    "Temp",
+    "Obj",
+    "Logs",
+    ".vs",
+    ".idea",
+    ".gradle",
+    ".pytest_cache",
+})
 RUNTIME_DEFAULTS = {
     "roadmap": "docs/Roadmap.md",
+    "vcs": "auto",
+    "handoff_dir": None,
+    "no_commit": False,
     "max_stages": 3,
     "timeout": 1200,
     "max_duration": None,
@@ -245,6 +272,18 @@ ARCH_LINK_RE = re.compile(
     r"(?:全局契约|\bArchitecture(?:\s+Doc)?)\s*[：:]\s*\[[^\]]*\]\(([^)]+)\)",
     re.IGNORECASE,
 )
+SCOPE_LABEL_RE = re.compile(
+    r"(?:作用范围|允许范围|模块范围|\bScope|\bAllowed\s+Paths?)\s*[：:]",
+    re.IGNORECASE,
+)
+HANDOFF_DIR_LABEL_RE = re.compile(
+    r"(?:交接目录|\bHandoff\s+Dir(?:ectory)?)\s*[：:]",
+    re.IGNORECASE,
+)
+HANDOFF_DIR_LINK_RE = re.compile(
+    r"(?:交接目录|\bHandoff\s+Dir(?:ectory)?)\s*[：:]\s*\[[^\]]*\]\(([^)]+)\)",
+    re.IGNORECASE,
+)
 MANUAL_HINT_RE = re.compile(
     r"(?:手动|人工操作|人工点击|人工登录|人工确认|人工审批|肉眼|目测|截图核对|真机|实机|扫码|弹窗确认|点击界面|\bGUI\b|\bmanual(?:ly)?\b|\bhuman\s+approval\b)",
     re.IGNORECASE,
@@ -276,7 +315,33 @@ class StageInfo:
 class RoadmapMeta:
     default_verify_cmd: str = ""
     architecture_path: str = ""
+    scope_paths: list[str] = dataclasses.field(default_factory=list)
+    handoff_dir: str = ""
     next_stage: StageInfo = dataclasses.field(default_factory=lambda: StageInfo(state="all_done"))
+
+
+@dataclasses.dataclass
+class VcsInfo:
+    vcs_type: str  # "git" | "svn"
+    root: Path
+    wc_root: Path
+    git_dir: Path | None = None
+    svn_bin: str = "svn"
+
+
+@dataclasses.dataclass(frozen=True)
+class FileFingerprint:
+    exists: bool
+    kind: str  # "file" | "dir" | "symlink" | "missing" | "unreadable"
+    size: int
+    digest: str
+
+
+@dataclasses.dataclass
+class WorktreeSnapshot:
+    status_map: dict[str, str]
+    fingerprints: dict[str, FileFingerprint]
+    meta_signatures: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -293,6 +358,19 @@ def normalize_rel_path(path_str: str) -> str:
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned
+
+
+def _normalize_vcs_path(path_str: str) -> str:
+    """规范化 VCS 原始输出路径：仅在 Windows 统一反斜杠并剥离前导 ./，不剥离真实文件名中的空格或引号。"""
+    cleaned = path_str.replace("\\", "/") if os.name == "nt" else path_str
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _path_cmp_key(path_str: str) -> str:
+    """跨平台路径比较键：Windows/macOS 使用 1-to-1 lower() 避免 Unicode casefold() 折叠失真。"""
+    return path_str.lower() if _is_case_insensitive_fs() else path_str
 
 
 def normalize_forbid_path(path_str: str) -> str | None:
@@ -334,16 +412,16 @@ def is_pid_alive(pid: int) -> bool:
 
 
 class RepoLock:
-    """基于 .git/roadmap-runner.lock 的防并发文件锁（不进入 Git 追踪）。"""
+    """防并发文件锁：Git 使用 .git/roadmap-runner.lock，SVN 使用系统临时目录锁（不污染工作副本）。"""
 
-    def __init__(self, git_dir: Path) -> None:
-        self.lock_path = git_dir / "roadmap-runner.lock"
+    def __init__(self, lock_dir: Path, lock_name: str = "roadmap-runner.lock") -> None:
+        self.lock_path = lock_dir / lock_name
         self.pid = os.getpid()
         self.acquired = False
 
     @contextmanager
     def _gc_guard(self):
-        path = self.lock_path.with_name(".roadmap-runner.lock.gc")
+        path = self.lock_path.with_name(f".{self.lock_path.name}.gc")
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
@@ -366,6 +444,7 @@ class RepoLock:
             return {}
 
     def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         self.token = uuid.uuid4().hex
         payload = json.dumps({"pid": self.pid, "token": self.token,
                               "started_at": datetime.datetime.now().isoformat()})
@@ -476,15 +555,221 @@ def decode_output(value: bytes | str | None) -> str:
         return value.decode("utf-8", errors="replace")
 
 
-def run_git(repo: Path, args: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-c", "core.quotepath=false", *args]
+def run_git(
+    repo: Path,
+    args: list[str],
+    timeout: int = 120,
+    *,
+    input_bytes: bytes | None = None,
+    literal_pathspecs: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["git"]
+    if literal_pathspecs:
+        cmd.append("--literal-pathspecs")
+    cmd.extend(["-c", "core.quotepath=false", *args])
     try:
-        result = subprocess.run(cmd, cwd=repo, capture_output=True, timeout=timeout,
-                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-        return subprocess.CompletedProcess(cmd, result.returncode, decode_output(result.stdout),
-                                           decode_output(result.stderr))
+        result = subprocess.run(
+            cmd,
+            cwd=repo,
+            input=input_bytes,
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        return subprocess.CompletedProcess(
+            cmd, result.returncode, decode_output(result.stdout), decode_output(result.stderr)
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", f"无法执行 git：{exc}")
     except subprocess.TimeoutExpired as exc:
         return subprocess.CompletedProcess(cmd, 124, decode_output(exc.stdout), decode_output(exc.stderr))
+
+
+def run_svn(
+    repo: Path,
+    args: list[str],
+    *,
+    svn_bin: str = "svn",
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [svn_bin, "--non-interactive", *args]
+    try:
+        result = subprocess.run(cmd, cwd=repo, capture_output=True, timeout=timeout)
+        return subprocess.CompletedProcess(
+            cmd, result.returncode, decode_output(result.stdout), decode_output(result.stderr)
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", f"无法执行 {svn_bin}：{exc}")
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(cmd, 124, decode_output(exc.stdout), decode_output(exc.stderr))
+
+
+def get_svn_info(repo: Path, *, svn_bin: str = "svn") -> dict[str, str]:
+    proc = run_svn(repo, ["info", "--xml"], svn_bin=svn_bin)
+    if proc.returncode != 0:
+        if proc.returncode == 127:
+            raise RuntimeError(
+                f"未找到 SVN 命令行工具 `{svn_bin}`（{proc.stderr.strip()}）。"
+                "若使用 TortoiseSVN，请勾选安装 Command Line Client Tools，或通过 --svn-bin 指定路径。"
+            )
+        raise RuntimeError(f"目标路径不是有效的 SVN 工作副本：{repo} ({proc.stderr.strip() or proc.stdout.strip()})")
+    try:
+        root_elem = ET.fromstring(proc.stdout)
+    except ET.ParseError as exc:
+        raise RuntimeError(f"无法解析 svn info --xml 输出：{exc}") from exc
+    entry = root_elem.find("entry")
+    if entry is None:
+        raise RuntimeError(f"svn info --xml 缺少 entry 节点：{repo}")
+    return {
+        "revision": (entry.attrib.get("revision") or "").strip(),
+        "url": (entry.findtext("url") or "").strip(),
+        "relative_url": (entry.findtext("relative-url") or "").strip(),
+        "wc_root": (entry.findtext("wc-info/wcroot-abspath") or "").strip(),
+    }
+
+
+def _find_nearest_vcs_marker(repo: Path) -> str | None:
+    cur = repo.resolve()
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists():
+            return "git"
+        if (candidate / ".svn").is_dir():
+            return "svn"
+    return None
+
+
+def detect_vcs(repo: Path, requested_vcs: str = "auto", *, svn_bin: str = "svn") -> VcsInfo:
+    mode = (requested_vcs or "auto").strip().lower()
+    if mode not in VCS_TYPES:
+        raise ValueError(f"不支持的 --vcs 类型：{requested_vcs}（可选：auto / git / svn）")
+
+    def _init_git() -> VcsInfo:
+        toplevel = get_git_toplevel(repo)
+        if repo.resolve() != toplevel:
+            raise ValueError(f"请传入仓库根目录：{toplevel}")
+        git_dir = get_git_dir(repo)
+        return VcsInfo(vcs_type="git", root=toplevel, wc_root=toplevel, git_dir=git_dir, svn_bin=svn_bin)
+
+    def _init_svn() -> VcsInfo:
+        info = get_svn_info(repo, svn_bin=svn_bin)
+        wc_root = Path(info["wc_root"]).resolve() if info.get("wc_root") else repo.resolve()
+        return VcsInfo(vcs_type="svn", root=repo.resolve(), wc_root=wc_root, git_dir=None, svn_bin=svn_bin)
+
+    if mode == "git":
+        return _init_git()
+    if mode == "svn":
+        return _init_svn()
+
+    marker = _find_nearest_vcs_marker(repo)
+    if marker == "git":
+        return _init_git()
+    if marker == "svn":
+        return _init_svn()
+
+    try:
+        return _init_git()
+    except RuntimeError as git_err:
+        try:
+            return _init_svn()
+        except RuntimeError as svn_err:
+            raise RuntimeError(
+                f"目标路径既不是有效的 Git 仓库，也不是有效的 SVN 工作副本：{repo}"
+                f"（git: {git_err}；svn: {svn_err}）"
+            ) from svn_err
+
+
+def build_vcs_lock(vcs: VcsInfo) -> RepoLock:
+    if vcs.vcs_type == "git" and vcs.git_dir is not None:
+        return RepoLock(vcs.git_dir)
+    key_source = _path_cmp_key(str(vcs.wc_root.resolve()))
+    digest = hashlib.sha256(key_source.encode("utf-8")).hexdigest()[:16]
+    lock_dir = Path(tempfile.gettempdir()) / "roadmap-runner-locks"
+    return RepoLock(lock_dir, lock_name=f"svn-{digest}.lock")
+
+
+def get_vcs_branch(vcs: VcsInfo) -> str:
+    if vcs.vcs_type == "git":
+        return get_current_branch(vcs.root)
+    info = get_svn_info(vcs.root, svn_bin=vcs.svn_bin)
+    return info.get("relative_url") or info.get("url") or "svn"
+
+
+def get_vcs_head_state(vcs: VcsInfo, *, targets: list[str] | None = None) -> str:
+    if vcs.vcs_type == "git":
+        return get_head_commit(vcs.root)
+    root_info = get_svn_info(vcs.root, svn_bin=vcs.svn_bin)
+    root_url = root_info.get("relative_url") or root_info.get("url") or ""
+    root_rev = root_info.get("revision") or ""
+    entries: list[str] = [f".={root_url}@r{root_rev}" if root_rev else f".={root_url}"]
+    existing_paths: list[str] = []
+    seen: set[str] = {"."}
+    for raw in targets or []:
+        rel = _normalize_vcs_path(raw)
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        if (vcs.root / rel).exists():
+            existing_paths.append(rel)
+        else:
+            entries.append(f"{rel}=<absent>")
+    if existing_paths:
+        proc = run_svn(vcs.root, ["info", "--xml", "--", *existing_paths], svn_bin=vcs.svn_bin)
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                root_elem = ET.fromstring(proc.stdout)
+            except ET.ParseError as exc:
+                raise RuntimeError(f"无法解析目标路径的 svn info --xml 输出：{exc}") from exc
+            parsed_targets = 0
+            for entry in root_elem.findall("entry"):
+                p = _normalize_vcs_path(entry.attrib.get("path") or "")
+                u = (entry.findtext("relative-url") or entry.findtext("url") or "").strip()
+                r = (entry.attrib.get("revision") or "").strip()
+                if p:
+                    parsed_targets += 1
+                    entries.append(f"{p}={u}@r{r}" if r else f"{p}={u}")
+            if parsed_targets == 0:
+                raise RuntimeError("svn info --xml 未返回任何目标路径基线信息，拒绝继续。")
+        else:
+            # 批量查询失败时逐路径核实：仅放行明确未版本控制的合法新目录，其余错误一律 fail-closed
+            for rel in existing_paths:
+                one = run_svn(vcs.root, ["info", "--xml", "--", rel], svn_bin=vcs.svn_bin)
+                if one.returncode == 0 and one.stdout.strip():
+                    try:
+                        root_elem = ET.fromstring(one.stdout)
+                    except ET.ParseError as exc:
+                        raise RuntimeError(f"无法解析 `{rel}` 的 svn info --xml 输出：{exc}") from exc
+                    entry = root_elem.find("entry")
+                    if entry is None:
+                        raise RuntimeError(f"`{rel}` 的 svn info --xml 缺少 entry 节点。")
+                    u = (entry.findtext("relative-url") or entry.findtext("url") or "").strip()
+                    r = (entry.attrib.get("revision") or "").strip()
+                    entries.append(f"{rel}={u}@r{r}" if r else f"{rel}={u}")
+                else:
+                    err_text = f"{one.stderr}\n{one.stdout}".lower()
+                    if (
+                        "w155010" in err_text
+                        or "not under version control" in err_text
+                        or "not a versioned resource" in err_text
+                    ):
+                        entries.append(f"{rel}=<unversioned>")
+                    else:
+                        raise RuntimeError(
+                            f"校验 SVN 目标基线 `{rel}` 失败（exit={one.returncode}）："
+                            f"{one.stderr.strip() or one.stdout.strip()}"
+                        )
+    return "|".join(sorted(entries))
+
+
+def get_vcs_recent_commits(vcs: VcsInfo, count: int = 3) -> str:
+    if vcs.vcs_type == "git":
+        return get_recent_commits(vcs.root, count=count)
+    try:
+        info = get_svn_info(vcs.root, svn_bin=vcs.svn_bin)
+        loc = info.get("relative_url") or info.get("url") or "svn"
+        rev = info.get("revision") or "unknown"
+        return f"（SVN 工作副本 {loc} @ r{rev}，本地运行不联网拉取远端日志）"
+    except RuntimeError:
+        return "（SVN 工作副本，本地运行不联网拉取远端日志）"
 
 
 def get_git_toplevel(repo: Path) -> Path:
@@ -527,20 +812,328 @@ def get_recent_commits(repo: Path, count: int = 3) -> str:
     return proc.stdout.strip()
 
 
-def get_changed_files(repo: Path) -> list[str]:
+def get_git_status_map(repo: Path) -> dict[str, str]:
     proc = run_git(repo, ["status", "--porcelain=v1", "-uall", "-z"])
     if proc.returncode != 0:
         raise RuntimeError(f"执行 git status 失败：{proc.stderr.strip()}")
-    paths: list[str] = []
+    status_map: dict[str, str] = {}
     records = iter(proc.stdout.split("\x00"))
     for record in records:
         if len(record) >= 4:
-            paths.append(record[3:])
-            if "R" in record[:2] or "C" in record[:2]:
-                old_path = next(records, "")
+            xy = record[:2]
+            path = _normalize_vcs_path(record[3:])
+            if path:
+                status_map[path] = xy
+            if "R" in xy or "C" in xy:
+                old_path = _normalize_vcs_path(next(records, ""))
                 if old_path:
-                    paths.append(old_path)
-    return [item for item in dict.fromkeys(paths) if item]
+                    status_map[old_path] = f"{xy}:from"
+    return status_map
+
+
+def get_git_index_signatures(repo: Path, paths: list[str]) -> dict[str, str]:
+    """读取指定路径在 Git index 中的 mode/blob/stage 签名，防止暂存区内容被隐蔽替换。"""
+    if not paths:
+        return {}
+    buckets: dict[str, list[str]] = {}
+    chunk: list[str] = []
+    chunk_len = 0
+
+    def _flush(batch: list[str]) -> None:
+        if not batch:
+            return
+        proc = run_git(repo, ["ls-files", "--stage", "-z", "--", *batch], literal_pathspecs=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"执行 git ls-files --stage 失败：{proc.stderr.strip()}")
+        for record in proc.stdout.split("\x00"):
+            if not record or "\t" not in record:
+                continue
+            meta_part, raw_path = record.split("\t", 1)
+            rel = _normalize_vcs_path(raw_path)
+            if rel:
+                buckets.setdefault(rel, []).append(meta_part.strip())
+
+    for path in paths:
+        if chunk and chunk_len + len(path) + 1 > 8000:
+            _flush(chunk)
+            chunk = []
+            chunk_len = 0
+        chunk.append(path)
+        chunk_len += len(path) + 1
+    _flush(chunk)
+    return {rel: ";".join(sorted(entries)) for rel, entries in buckets.items()}
+
+
+def get_changed_files(repo: Path) -> list[str]:
+    return list(get_git_status_map(repo).keys())
+
+
+def _expand_unversioned_dir(
+    repo: Path,
+    dir_rel: str,
+    *,
+    cap: int | None = None,
+) -> list[str]:
+    """展开 SVN 未版本控制目录中的文件列表（类似 git status -uall），不跟随符号链接；超上限则 fail-closed。"""
+    repo_root = repo.resolve()
+    target_dir = repo_root / dir_rel
+    if _is_reparse_or_symlink(target_dir) or not target_dir.is_dir():
+        return [dir_rel]
+    found: list[str] = []
+    stack: list[Path] = [target_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name in (".svn", ".git"):
+                        continue
+                    entry_path = Path(entry.path)
+                    try:
+                        rel = entry_path.relative_to(repo_root).as_posix()
+                    except ValueError:
+                        continue
+                    if _is_reparse_or_symlink(entry_path):
+                        found.append(rel)
+                    elif entry.is_dir(follow_symlinks=False):
+                        stack.append(entry_path)
+                    else:
+                        found.append(rel)
+                    if cap is not None and len(found) > cap:
+                        raise RuntimeError(
+                            f"SVN 工作副本在作用域外存在超过 {cap} 个未版本控制文件的目录（{dir_rel}），"
+                            "为避免作用域隔离出现盲区已拒绝继续；请先将该目录加入 svn:ignore，或将 --repo 直接指向独立模块子目录。"
+                        )
+        except OSError as exc:
+            raise RuntimeError(f"无法扫描 SVN 未版本控制目录 {dir_rel}：{exc}") from exc
+    return sorted(found) if found else [dir_rel]
+
+
+def get_svn_prop_signatures(
+    repo: Path,
+    prop_dirty_paths: list[str],
+    *,
+    svn_bin: str = "svn",
+) -> dict[str, str]:
+    """读取存在本地属性变更条目的真实属性哈希，防止已修改属性被二次篡改。"""
+    if not prop_dirty_paths:
+        return {}
+    repo_root = repo.resolve()
+    signatures: dict[str, str] = {}
+    chunk: list[str] = []
+    chunk_len = 0
+
+    def _flush(batch: list[str]) -> None:
+        if not batch:
+            return
+        proc = run_svn(repo, ["proplist", "--xml", "--verbose", "--", *batch], svn_bin=svn_bin)
+        if proc.returncode != 0:
+            raise RuntimeError(f"执行 svn proplist --xml 失败：{proc.stderr.strip() or proc.stdout.strip()}")
+        try:
+            root_elem = ET.fromstring(proc.stdout)
+        except ET.ParseError as exc:
+            raise RuntimeError(f"无法解析 svn proplist --xml 输出：{exc}") from exc
+        for target_elem in root_elem.findall(".//target"):
+            raw_p = target_elem.attrib.get("path", "")
+            if not raw_p:
+                continue
+            cand = Path(raw_p)
+            if not cand.is_absolute():
+                cand = repo_root / cand
+            try:
+                rel = cand.resolve().relative_to(repo_root).as_posix()
+            except (OSError, ValueError):
+                rel = _normalize_vcs_path(raw_p)
+            pairs = sorted(
+                (prop.attrib.get("name", ""), prop.text or "")
+                for prop in target_elem.findall("property")
+            )
+            payload = json.dumps(pairs, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            signatures[rel] = hashlib.sha256(payload).hexdigest()
+
+    for path in prop_dirty_paths:
+        if chunk and chunk_len + len(path) + 1 > 8000:
+            _flush(chunk)
+            chunk = []
+            chunk_len = 0
+        chunk.append(path)
+        chunk_len += len(path) + 1
+    _flush(chunk)
+    return signatures
+
+
+def get_svn_status_map(
+    repo: Path,
+    *,
+    svn_bin: str = "svn",
+    scope_paths: list[str] | None = None,
+    extra_allowed: list[str] | None = None,
+) -> dict[str, str]:
+    proc = run_svn(repo, ["status", "--xml"], svn_bin=svn_bin)
+    if proc.returncode != 0:
+        raise RuntimeError(f"执行 svn status 失败：{proc.stderr.strip() or proc.stdout.strip()}")
+    try:
+        root_elem = ET.fromstring(proc.stdout)
+    except ET.ParseError as exc:
+        raise RuntimeError(f"无法解析 svn status --xml 输出：{exc}") from exc
+
+    repo_root = repo.resolve()
+    active_scopes = list(scope_paths or [])
+    extra_prefixes = [p for p in (extra_allowed or []) if p]
+    status_map: dict[str, str] = {}
+
+    for entry in root_elem.findall(".//entry"):
+        raw_path = entry.attrib.get("path", "")
+        wc_status = entry.find("wc-status")
+        if not raw_path or wc_status is None:
+            continue
+        item = (wc_status.attrib.get("item") or "none").strip().lower()
+        props = (wc_status.attrib.get("props") or "none").strip().lower()
+        if item in ("external", "ignored"):
+            continue
+        if item in ("normal", "none", "") and props in ("none", "normal", ""):
+            continue
+
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = repo_root / candidate
+        try:
+            rel = candidate.resolve().relative_to(repo_root).as_posix()
+        except (OSError, ValueError):
+            norm_raw = _normalize_vcs_path(raw_path)
+            if not norm_raw or norm_raw.startswith("/") or re.match(r"^[A-Za-z]:", norm_raw):
+                continue
+            rel = norm_raw
+
+        if rel in ("", "."):
+            if props not in ("none", "normal", ""):
+                status_map["."] = f"{item}:{props}"
+            continue
+
+        status_val = f"{item}:{props}" if props not in ("none", "normal", "") else item
+        full_path = repo_root / rel
+        if item == "unversioned" and not _is_reparse_or_symlink(full_path) and full_path.is_dir():
+            in_focus = (
+                not active_scopes
+                or is_path_within_prefixes(rel, active_scopes)
+                or is_path_within_prefixes(rel, extra_prefixes)
+                or any(
+                    is_path_within_prefixes(p, [rel])
+                    for p in (*active_scopes, *extra_prefixes)
+                )
+            )
+            cap = None if in_focus else UNVERSIONED_OUT_OF_SCOPE_DIR_CAP
+            for expanded in _expand_unversioned_dir(repo_root, rel, cap=cap):
+                status_map[expanded] = status_val
+        else:
+            status_map[rel] = status_val
+
+    return status_map
+
+
+def get_vcs_status_map(
+    vcs: VcsInfo,
+    *,
+    scope_paths: list[str] | None = None,
+    extra_allowed: list[str] | None = None,
+) -> dict[str, str]:
+    if vcs.vcs_type == "git":
+        return get_git_status_map(vcs.root)
+    return get_svn_status_map(
+        vcs.root,
+        svn_bin=vcs.svn_bin,
+        scope_paths=scope_paths,
+        extra_allowed=extra_allowed,
+    )
+
+
+def fingerprint_path(repo: Path, rel_path: str) -> FileFingerprint:
+    target = repo / rel_path
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return FileFingerprint(exists=False, kind="missing", size=0, digest="")
+    except OSError:
+        return FileFingerprint(exists=True, kind="unreadable", size=-1, digest="")
+
+    is_reparse = bool(
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+    if stat.S_ISLNK(info.st_mode) or is_reparse:
+        try:
+            link_target = os.readlink(target)
+        except OSError:
+            link_target = ""
+        return FileFingerprint(exists=True, kind="symlink", size=0, digest=link_target)
+
+    if stat.S_ISDIR(info.st_mode):
+        return FileFingerprint(exists=True, kind="dir", size=0, digest="")
+
+    if not stat.S_ISREG(info.st_mode):
+        return FileFingerprint(exists=True, kind="other", size=info.st_size, digest="")
+
+    size = info.st_size
+    try:
+        hasher = hashlib.sha256()
+        with target.open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return FileFingerprint(exists=True, kind="file", size=size, digest=hasher.hexdigest())
+    except OSError:
+        return FileFingerprint(
+            exists=True,
+            kind="unreadable",
+            size=size,
+            digest=f"mtime:{getattr(info, 'st_mtime_ns', 0)}",
+        )
+
+
+def take_worktree_snapshot(
+    vcs: VcsInfo,
+    *,
+    scope_paths: list[str] | None = None,
+    extra_allowed: list[str] | None = None,
+) -> WorktreeSnapshot:
+    status_map = get_vcs_status_map(
+        vcs,
+        scope_paths=scope_paths,
+        extra_allowed=extra_allowed,
+    )
+    fingerprints = {rel: fingerprint_path(vcs.root, rel) for rel in status_map}
+    meta_signatures: dict[str, str] = {}
+    if vcs.vcs_type == "git" and status_map:
+        meta_signatures = get_git_index_signatures(vcs.root, sorted(status_map.keys()))
+    elif vcs.vcs_type == "svn" and status_map:
+        prop_dirty = sorted(rel for rel, st in status_map.items() if ":" in st)
+        if prop_dirty:
+            meta_signatures = get_svn_prop_signatures(vcs.root, prop_dirty, svn_bin=vcs.svn_bin)
+    return WorktreeSnapshot(
+        status_map=status_map,
+        fingerprints=fingerprints,
+        meta_signatures=meta_signatures,
+    )
+
+
+def diff_snapshots(before: WorktreeSnapshot, after: WorktreeSnapshot) -> list[str]:
+    changed: list[str] = []
+    all_paths = sorted(set(before.status_map) | set(after.status_map))
+    for path in all_paths:
+        if path not in before.status_map or path not in after.status_map:
+            changed.append(path)
+            continue
+        if before.status_map[path] != after.status_map[path]:
+            changed.append(path)
+            continue
+        if before.fingerprints.get(path) != after.fingerprints.get(path):
+            changed.append(path)
+            continue
+        if before.meta_signatures.get(path) != after.meta_signatures.get(path):
+            changed.append(path)
+    return changed
 
 
 def is_sensitive_path(rel_path: str) -> bool:
@@ -554,12 +1147,84 @@ def _is_case_insensitive_fs() -> bool:
     return os.name == "nt" or sys.platform == "darwin"
 
 
+def normalize_scope_path(repo: Path, base_dir: Path, raw_path: str) -> str | None:
+    cleaned = raw_path.strip().strip('"').strip("'").replace("\\", "/")
+    if not cleaned:
+        return None
+    if cleaned.startswith("./") or cleaned.startswith("../") or cleaned in (".", ".."):
+        repo_root = repo.resolve()
+        candidate = (base_dir / cleaned).resolve()
+        try:
+            rel = candidate.relative_to(repo_root).as_posix()
+        except ValueError:
+            return None
+        return None if rel in ("", ".") else rel
+    return normalize_forbid_path(cleaned)
+
+
+def is_path_within_prefixes(rel_path: str, prefixes: list[str]) -> bool:
+    if not prefixes:
+        return False
+    norm = _normalize_vcs_path(rel_path)
+    candidate = _path_cmp_key(norm)
+    for item in prefixes:
+        prefix = normalize_forbid_path(item)
+        if not prefix:
+            continue
+        pref_cmp = _path_cmp_key(prefix)
+        if candidate == pref_cmp or candidate.startswith(f"{pref_cmp}/"):
+            return True
+    return False
+
+
+def is_direct_child_of_dir(rel_path: str, dir_rel: str) -> bool:
+    """判断 rel_path 是否为 dir_rel 的直接子文件（防止 docs/handoff 越权覆盖 docs/handoff/<sub-roadmap>/）。"""
+    norm_file = _normalize_vcs_path(rel_path)
+    norm_dir = normalize_forbid_path(dir_rel)
+    if not norm_file or not norm_dir:
+        return False
+    parent = Path(norm_file).parent.as_posix()
+    return _path_cmp_key(parent) == _path_cmp_key(norm_dir)
+
+
+def is_path_in_effective_scope(
+    rel_path: str,
+    scope_paths: list[str],
+    roadmap_rel: str,
+    handoff_dir: str,
+) -> bool:
+    if not scope_paths:
+        return True
+    norm = _normalize_vcs_path(rel_path)
+    cand = _path_cmp_key(norm)
+    rm_cmp = _path_cmp_key(_normalize_vcs_path(roadmap_rel))
+    if rm_cmp and cand == rm_cmp:
+        return True
+    if handoff_dir and is_direct_child_of_dir(norm, handoff_dir):
+        return True
+    return is_path_within_prefixes(norm, scope_paths)
+
+
+def find_scope_violations(
+    paths: list[str],
+    scope_paths: list[str],
+    roadmap_rel: str,
+    handoff_dir: str,
+) -> list[str]:
+    if not scope_paths:
+        return []
+    return [
+        p.replace("\\", "/")
+        for p in paths
+        if not is_path_in_effective_scope(p, scope_paths, roadmap_rel, handoff_dir)
+    ]
+
+
 def find_policy_violations(paths: list[str], forbid_paths: list[str]) -> tuple[list[str], list[str]]:
     sensitive_hits: list[str] = []
     forbidden_hits: list[str] = []
-    case_insensitive = _is_case_insensitive_fs()
     normalized_forbid = [
-        p.casefold() if case_insensitive else p
+        _path_cmp_key(p)
         for item in forbid_paths
         if (p := normalize_forbid_path(item)) is not None
     ]
@@ -568,23 +1233,113 @@ def find_policy_violations(paths: list[str], forbid_paths: list[str]) -> tuple[l
         if is_sensitive_path(norm):
             sensitive_hits.append(norm)
         for prefix in normalized_forbid:
-            candidate = norm.casefold() if case_insensitive else norm
+            candidate = _path_cmp_key(norm)
             if candidate == prefix or candidate.startswith(f"{prefix}/"):
                 forbidden_hits.append(norm)
                 break
     return sensitive_hits, forbidden_hits
 
 
-def changed_files_error(changed: list[str], forbidden: list[str]) -> str:
+def changed_files_error(
+    changed: list[str],
+    forbidden: list[str],
+    *,
+    scope_paths: list[str] | None = None,
+    roadmap_rel: str = "",
+    handoff_dir: str = "",
+) -> str:
     if not changed:
         return "未检测到任何工作区变更（防空提交拦截）"
     sensitive, denied = find_policy_violations(changed, forbidden)
+    out_of_scope = find_scope_violations(changed, scope_paths or [], roadmap_rel, handoff_dir)
     reasons = []
     if sensitive:
         reasons.append(f"命中敏感文件红线: {', '.join(sensitive)}")
     if denied:
         reasons.append(f"越权修改禁改目录: {', '.join(denied)}")
+    if out_of_scope:
+        reasons.append(f"越权修改作用域外文件: {', '.join(out_of_scope)}")
     return "安全门禁拦截，严禁提交：" + "；".join(reasons) if reasons else ""
+
+
+def _validate_repo_dir_no_symlink(repo: Path, rel_dir: str, label: str) -> str:
+    norm = normalize_forbid_path(rel_dir)
+    if norm is None:
+        raise ValueError(f"{label}必须为仓库内有效相对路径：{rel_dir}")
+    repo_root = repo.resolve()
+    cur = repo_root
+    for part in Path(norm).parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise ValueError(f"{label}不能包含符号链接或重解析点：{rel_dir}")
+    resolved_dir = (repo_root / norm).resolve()
+    try:
+        canonical = resolved_dir.relative_to(repo_root).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"{label}越出仓库目录：{rel_dir}") from exc
+    cur = repo_root
+    for part in Path(canonical).parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise ValueError(f"{label}不能包含符号链接或重解析点：{rel_dir}")
+    return canonical
+
+
+def resolve_handoff_dir(
+    repo: Path,
+    roadmap_rel: str,
+    *,
+    cli_handoff_dir: str | None = None,
+    header_handoff_dir: str = "",
+    config_handoff_dir: str | None = None,
+) -> str:
+    raw = (
+        cli_handoff_dir
+        if cli_handoff_dir is not None and cli_handoff_dir.strip()
+        else header_handoff_dir.strip()
+        if header_handoff_dir.strip()
+        else (config_handoff_dir or "").strip()
+    )
+    if raw:
+        return _validate_repo_dir_no_symlink(repo, raw, "交接目录")
+
+    rm_norm = _normalize_vcs_path(roadmap_rel)
+    if rm_norm.lower() == "docs/roadmap.md":
+        default_dir = "docs/handoff"
+    else:
+        rm_path = Path(rm_norm)
+        parent = rm_path.parent.as_posix()
+        base = "handoff" if parent in ("", ".") else f"{parent}/handoff"
+        if rm_path.stem.lower() == "roadmap":
+            default_dir = base
+        else:
+            raw_stem = rm_path.stem
+            safe_stem = re.sub(r"[^A-Za-z0-9_.\-\u4e00-\u9fff]+", "-", raw_stem).strip("-") or "roadmap"
+            if safe_stem != raw_stem:
+                stem_hash = hashlib.sha256(raw_stem.encode("utf-8")).hexdigest()[:6]
+                safe_stem = f"{safe_stem}-{stem_hash}"
+            default_dir = f"{base}/{safe_stem}"
+    return _validate_repo_dir_no_symlink(repo, default_dir, "交接目录")
+
+
+def resolve_scope_paths(
+    *,
+    cli_scopes: list[str] | None,
+    header_scopes: list[str],
+    config_scopes: list[str],
+) -> list[str]:
+    chosen = cli_scopes if cli_scopes else (header_scopes if header_scopes else config_scopes)
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in chosen:
+        norm = normalize_forbid_path(item)
+        if norm is None:
+            raise ValueError(f"作用域路径必须为仓库内有效相对路径：{item}")
+        key = _path_cmp_key(norm)
+        if key not in seen:
+            seen.add(key)
+            result.append(norm)
+    return result
 
 
 def resolve_doc_relative_path(repo: Path, base_dir: Path, raw_link: str) -> str:
@@ -767,18 +1522,197 @@ def _extract_header_default_verify_cmd(visible_text: str) -> str:
     return ""
 
 
+def _extract_header_scope_paths_line(
+    repo: Path, roadmap_path: Path, raw_line: str
+) -> tuple[bool, list[str], list[str]]:
+    spans = _find_inline_code_spans(raw_line)
+    masked = _mask_inline_code(raw_line, spans)
+    match = SCOPE_LABEL_RE.search(masked)
+    if not match:
+        return False, [], []
+    after_pos = match.end()
+    raw_tokens: list[str] = []
+    for start, _, inner in spans:
+        if start < after_pos:
+            continue
+        for token in re.split(r"[,，;；]+", inner):
+            cleaned = token.strip()
+            if cleaned:
+                raw_tokens.append(cleaned)
+    valid: list[str] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+    trailing_plain = masked[after_pos:]
+    for bare in re.split(r"[,，;；、\s]+", trailing_plain):
+        cleaned_bare = bare.strip()
+        if cleaned_bare:
+            invalid.append(cleaned_bare)
+    for token in raw_tokens:
+        norm = normalize_scope_path(repo, roadmap_path.parent, token)
+        if norm is None:
+            invalid.append(token)
+            continue
+        key = _path_cmp_key(norm)
+        if key not in seen:
+            seen.add(key)
+            valid.append(norm)
+    return True, valid, invalid
+
+
+def _extract_header_scope_paths(
+    repo: Path, roadmap_path: Path, visible_text: str
+) -> tuple[bool, list[str], list[str]]:
+    """在首个已识别阶段行之前提取头部作用范围（支持多个反引号或逗号分隔；禁止重复声明）。"""
+    found = False
+    first_valid: list[str] = []
+    all_invalid: list[str] = []
+    for raw_line in visible_text.splitlines():
+        if _is_recognized_stage_line(raw_line):
+            break
+        has_label, valid, invalid = _extract_header_scope_paths_line(repo, roadmap_path, raw_line)
+        if not has_label:
+            continue
+        if not found:
+            found = True
+            first_valid = valid
+            all_invalid.extend(invalid)
+        else:
+            all_invalid.append("重复声明作用范围行")
+            all_invalid.extend(invalid)
+    return found, first_valid, all_invalid
+
+
+def _extract_header_handoff_dir_line(
+    repo: Path, roadmap_path: Path, raw_line: str
+) -> tuple[bool, str, str]:
+    spans = _find_inline_code_spans(raw_line)
+    masked = _mask_inline_code(raw_line, spans)
+    match = HANDOFF_DIR_LABEL_RE.search(masked)
+    if not match:
+        return False, "", ""
+    link_match = HANDOFF_DIR_LINK_RE.search(raw_line)
+    if link_match:
+        raw_target = link_match.group(1).strip()
+        resolved = resolve_doc_relative_path(repo, roadmap_path.parent, raw_target)
+        return (True, resolved, "") if resolved else (True, "", raw_target)
+    after_pos = match.end()
+    for start, _, inner in spans:
+        if start < after_pos:
+            continue
+        raw_val = inner.strip()
+        if not raw_val:
+            return True, "", ""
+        resolved = normalize_scope_path(repo, roadmap_path.parent, raw_val)
+        return (True, resolved, "") if resolved else (True, "", raw_val)
+    return True, "", ""
+
+
+def _extract_header_handoff_dir(
+    repo: Path, roadmap_path: Path, visible_text: str
+) -> tuple[bool, str, str]:
+    """在首个已识别阶段行之前提取头部交接目录（支持反引号路径或 Markdown 链接；禁止重复声明）。"""
+    found = False
+    first_resolved = ""
+    first_invalid = ""
+    for raw_line in visible_text.splitlines():
+        if _is_recognized_stage_line(raw_line):
+            break
+        has_label, resolved, invalid = _extract_header_handoff_dir_line(repo, roadmap_path, raw_line)
+        if not has_label:
+            continue
+        if not found:
+            found = True
+            first_resolved = resolved
+            first_invalid = invalid
+        else:
+            return True, first_resolved, "重复声明交接目录行"
+    return found, first_resolved, first_invalid
+
+
+def _is_safe_repo_file(repo: Path, rel_path: str) -> bool:
+    norm = _normalize_vcs_path(rel_path)
+    if not norm or Path(norm).is_absolute() or norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return False
+    repo_root = repo.resolve()
+    cur = repo_root
+    for part in Path(norm).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return False
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            return False
+    target = (repo_root / norm).resolve()
+    try:
+        canonical = target.relative_to(repo_root).as_posix()
+    except ValueError:
+        return False
+    cur = repo_root
+    for part in Path(canonical).parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            return False
+    return target.is_file()
+
+
+def _validate_roadmap_header_contracts(
+    repo: Path, roadmap_path: Path, visible_text: str, roadmap_rel: str
+) -> None:
+    """在正式/干跑启动前校验 Roadmap 头部安全元数据（作用范围、交接目录），防止格式错误静默退化为全仓模式。"""
+    has_scope, valid_scopes, invalid_scopes = _extract_header_scope_paths(repo, roadmap_path, visible_text)
+    if has_scope:
+        if invalid_scopes:
+            raise ValueError(
+                f"{roadmap_rel} 头部作用范围包含未用反引号包裹、无效或越出仓库的路径（已拒绝启动）："
+                f"{', '.join(invalid_scopes)}"
+            )
+        if not valid_scopes:
+            raise ValueError(
+                f"{roadmap_rel} 头部声明了作用范围但未用反引号包裹有效路径（应为 作用范围：`mod/a`, `mod/b`），"
+                "已拒绝启动以避免静默退化为全仓模式。"
+            )
+    has_hd, resolved_hd, bad_hd = _extract_header_handoff_dir(repo, roadmap_path, visible_text)
+    if has_hd:
+        if bad_hd:
+            raise ValueError(f"{roadmap_rel} 头部交接目录无效或越出仓库目录：{bad_hd}")
+        if not resolved_hd:
+            raise ValueError(
+                f"{roadmap_rel} 头部声明了交接目录但缺少反引号路径或 Markdown 链接（应为 交接目录：`mod/a/handoff`）。"
+            )
+
+
 def parse_roadmap_text(repo: Path, roadmap_path: Path, text: str) -> RoadmapMeta:
     visible_text = strip_fenced_code_blocks(text)
     default_verify_cmd = _extract_header_default_verify_cmd(visible_text)
+    _, scope_paths, _ = _extract_header_scope_paths(repo, roadmap_path, visible_text)
+    _, header_handoff_dir, _ = _extract_header_handoff_dir(repo, roadmap_path, visible_text)
 
     architecture_path = ""
     arch_match = ARCH_LINK_RE.search(visible_text)
     if arch_match:
         resolved = resolve_doc_relative_path(repo, roadmap_path.parent, arch_match.group(1))
-        if (repo / resolved).is_file():
+        if resolved and _is_safe_repo_file(repo, resolved):
             architecture_path = resolved
-    elif (repo / "docs" / "architecture.md").is_file():
-        architecture_path = "docs/architecture.md"
+    else:
+        try:
+            rm_parent_rel = roadmap_path.parent.relative_to(repo.resolve()).as_posix()
+        except ValueError:
+            try:
+                rm_parent_rel = roadmap_path.parent.resolve().relative_to(repo.resolve()).as_posix()
+            except ValueError:
+                rm_parent_rel = ""
+        sibling_rel = (
+            "architecture.md"
+            if rm_parent_rel == "."
+            else f"{rm_parent_rel}/architecture.md"
+            if rm_parent_rel
+            else ""
+        )
+        if sibling_rel and _is_safe_repo_file(repo, sibling_rel):
+            architecture_path = sibling_rel
+        elif _is_safe_repo_file(repo, "docs/architecture.md"):
+            architecture_path = "docs/architecture.md"
 
     blocked_match = STAGE_BLOCKED_RE.search(visible_text)
     if blocked_match:
@@ -791,6 +1725,8 @@ def parse_roadmap_text(repo: Path, roadmap_path: Path, text: str) -> RoadmapMeta
         return RoadmapMeta(
             default_verify_cmd=default_verify_cmd,
             architecture_path=architecture_path,
+            scope_paths=scope_paths,
+            handoff_dir=header_handoff_dir,
             next_stage=stage,
         )
 
@@ -799,6 +1735,8 @@ def parse_roadmap_text(repo: Path, roadmap_path: Path, text: str) -> RoadmapMeta
         return RoadmapMeta(
             default_verify_cmd=default_verify_cmd,
             architecture_path=architecture_path,
+            scope_paths=scope_paths,
+            handoff_dir=header_handoff_dir,
             next_stage=StageInfo(state="all_done"),
         )
 
@@ -824,6 +1762,8 @@ def parse_roadmap_text(repo: Path, roadmap_path: Path, text: str) -> RoadmapMeta
     return RoadmapMeta(
         default_verify_cmd=default_verify_cmd,
         architecture_path=architecture_path,
+        scope_paths=scope_paths,
+        handoff_dir=header_handoff_dir,
         next_stage=stage,
     )
 
@@ -1190,6 +2130,67 @@ def lint_roadmap_text(
                         )
                     )
 
+            has_scope_label, valid_scopes, invalid_scopes = _extract_header_scope_paths_line(
+                repo, roadmap_path, raw_line
+            )
+            if has_scope_label:
+                if not valid_scopes and not invalid_scopes:
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="invalid_scope_syntax",
+                            line=lineno,
+                            message="头部作用范围缺少反引号路径（应为 作用范围：`modules/auth`, `tests/auth` 或 Scope: `modules/auth`）",
+                            snippet=line,
+                        )
+                    )
+                for bad_scope in invalid_scopes:
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="scope_outside_repo",
+                            line=lineno,
+                            message=f"头部作用范围路径无效或越出仓库目录：{bad_scope}",
+                            snippet=line,
+                        )
+                    )
+                for ok_scope in valid_scopes:
+                    if not (repo / ok_scope).exists():
+                        issues.append(
+                            LintIssue(
+                                severity="warning",
+                                code="missing_scope_path",
+                                line=lineno,
+                                message=f"头部作用范围路径当前不存在（若由后续阶段新建可忽略）：{ok_scope}",
+                                snippet=line,
+                            )
+                        )
+
+            has_hd_label, resolved_hd, bad_hd = _extract_header_handoff_dir_line(
+                repo, roadmap_path, raw_line
+            )
+            if has_hd_label:
+                if bad_hd:
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="handoff_dir_outside_repo",
+                            line=lineno,
+                            message=f"头部交接目录路径无效或越出仓库目录：{bad_hd}",
+                            snippet=line,
+                        )
+                    )
+                elif not resolved_hd:
+                    issues.append(
+                        LintIssue(
+                            severity="error",
+                            code="invalid_handoff_dir_syntax",
+                            line=lineno,
+                            message="头部交接目录缺少反引号路径或 Markdown 链接（应为 交接目录：`modules/auth/handoff`）",
+                            snippet=line,
+                        )
+                    )
+
         if ARCH_LABEL_RE.search(raw_line):
             has_explicit_arch = True
             arch_match = ARCH_LINK_RE.search(raw_line)
@@ -1240,13 +2241,14 @@ def lint_roadmap_text(
             )
         )
 
-    if not has_explicit_arch and not (repo / "docs" / "architecture.md").is_file():
+    sibling_arch_exists = (roadmap_path.parent / "architecture.md").is_file()
+    if not has_explicit_arch and not sibling_arch_exists and not (repo / "docs" / "architecture.md").is_file():
         issues.append(
             LintIssue(
                 severity="warning",
                 code="missing_architecture_doc",
                 line=0,
-                message="未声明 `全局契约` 且仓库无默认 `docs/architecture.md`（小项目可忽略）",
+                message="未声明 `全局契约` 且无同目录或默认 `docs/architecture.md`（小项目可忽略）",
             )
         )
 
@@ -1301,18 +2303,168 @@ def is_stage_marked_blocked(roadmap_path: Path, stage_id: str) -> bool:
     return any(match.group("id").strip() == stage_id for match in STAGE_BLOCKED_RE.finditer(text))
 
 
-def find_latest_handoff(repo: Path) -> str:
-    handoff_dir = repo / "docs" / "handoff"
-    if not handoff_dir.is_dir():
+def discover_roadmaps(
+    repo: Path,
+    config_roadmap: str = "",
+    *,
+    config_scopes: list[str] | None = None,
+    config_handoff_dir: str | None = None,
+) -> list[dict[str, Any]]:
+    """扫描仓库内所有候选 Roadmap 文档（跳过构建/依赖目录与符号链接），供大型多 Roadmap 项目选择。"""
+    repo_root = repo.resolve()
+    candidates: set[Path] = set()
+    if config_roadmap.strip():
+        try:
+            cfg_path, _ = _resolve_roadmap_path_safely(repo_root, config_roadmap)
+            if cfg_path.is_file():
+                candidates.add(cfg_path)
+        except ValueError:
+            pass
+
+    stack: list[Path] = [repo_root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_path = Path(entry.path)
+                    if _is_reparse_or_symlink(entry_path):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name in DISCOVERY_SKIP_DIRS:
+                            continue
+                        stack.append(entry_path)
+                    elif entry.is_file(follow_symlinks=False):
+                        name_lower = entry.name.lower()
+                        if name_lower.endswith(".md") and "roadmap" in name_lower:
+                            candidates.add(entry_path.resolve())
+        except OSError:
+            continue
+
+    items: list[dict[str, Any]] = []
+    for path in sorted(candidates, key=lambda p: p.relative_to(repo_root).as_posix().lower()):
+        rel = path.relative_to(repo_root).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8")
+            visible = strip_fenced_code_blocks(text)
+            meta = parse_roadmap_text(repo_root, path, visible)
+            pending = sum(1 for _ in STAGE_PENDING_RE.finditer(visible))
+            blocked = sum(1 for _ in STAGE_BLOCKED_RE.finditer(visible))
+            done = 0
+            cancelled = 0
+            for raw_line in visible.splitlines():
+                if STAGE_INACTIVE_RE.match(raw_line):
+                    cb = CHECKBOX_LINE_RE.match(raw_line)
+                    if cb and cb.group("mark") == "-":
+                        cancelled += 1
+                    else:
+                        done += 1
+            try:
+                effective_scopes = resolve_scope_paths(
+                    cli_scopes=[],
+                    header_scopes=meta.scope_paths,
+                    config_scopes=list(config_scopes or []),
+                )
+            except ValueError:
+                effective_scopes = list(meta.scope_paths)
+            try:
+                resolved_hd = resolve_handoff_dir(
+                    repo_root,
+                    rel,
+                    header_handoff_dir=meta.handoff_dir,
+                    config_handoff_dir=config_handoff_dir,
+                )
+            except ValueError:
+                resolved_hd = ""
+            items.append({
+                "path": rel,
+                "state": meta.next_stage.state,
+                "next_stage_id": meta.next_stage.stage_id,
+                "pending": pending,
+                "done": done,
+                "blocked": blocked,
+                "cancelled": cancelled,
+                "scope_paths": effective_scopes,
+                "handoff_dir": resolved_hd,
+            })
+        except (OSError, UnicodeDecodeError):
+            continue
+    return items
+
+
+def find_latest_handoff(repo: Path, handoff_dir_rel: str = "docs/handoff") -> str:
+    try:
+        safe_dir_rel = _validate_repo_dir_no_symlink(repo, handoff_dir_rel or "docs/handoff", "交接目录")
+    except ValueError:
         return "（无历史交接文档，本阶段为首个推进阶段）"
+    repo_root = repo.resolve()
+    handoff_dir = repo_root / safe_dir_rel
+    if not handoff_dir.is_dir() or _is_reparse_or_symlink(handoff_dir):
+        return "（无历史交接文档，本阶段为首个推进阶段）"
+    candidates = [
+        p
+        for p in handoff_dir.glob("*.md")
+        if not _is_reparse_or_symlink(p) and p.is_file()
+    ]
     files = sorted(
-        handoff_dir.glob("*.md"),
-        key=lambda p: (p.stat().st_mtime, p.name),
+        candidates,
+        key=lambda p: (p.lstat().st_mtime, p.name),
         reverse=True,
     )
     if not files:
         return "（无历史交接文档，本阶段为首个推进阶段）"
-    return files[0].relative_to(repo).as_posix()
+    return files[0].relative_to(repo_root).as_posix()
+
+
+def build_scope_notice(
+    scope_paths: list[str],
+    roadmap_rel: str,
+    handoff_dir: str,
+    ignored_dirty_count: int = 0,
+) -> str:
+    if not scope_paths:
+        return ""
+    allowed_items = list(scope_paths)
+    if roadmap_rel and roadmap_rel not in allowed_items:
+        allowed_items.append(roadmap_rel)
+    if handoff_dir and handoff_dir not in allowed_items:
+        allowed_items.append(f"{handoff_dir}/")
+    allowed_text = "、".join(f"`{item}`" for item in allowed_items)
+    dirty_note = (
+        f"当前工作区在作用域外已有 {ignored_dirty_count} 个无关未提交改动，"
+        "它们属于其他任务，**严禁修改、删除、还原（revert/checkout）或暂存这些作用域外文件**。"
+        if ignored_dirty_count > 0
+        else "严禁修改、删除或触碰任何作用域外文件。"
+    )
+    return (
+        f"> 【模块作用域隔离】本 Roadmap 仅允许写入以下路径：{allowed_text}（交接目录仅允许直接写入单阶段文档）。\n"
+        f"> {dirty_note}外层引擎会在提交/收尾前比对文件与元数据快照，任何越界改动都会触发安全门禁停机。"
+    )
+
+
+def build_commit_policy_notice(vcs_type: str, commit_enabled: bool, scoped: bool = False) -> str:
+    if vcs_type == "svn":
+        return (
+            "严禁执行 `svn commit`、`svn switch`、`svn update`、`svn relocate`、`svn merge` "
+            "或对作用域外文件执行 `svn revert`/`svn delete`（本仓库为 SVN 项目，自动推进仅在本地工作副本推进，"
+            "绝不向远端 SVN 服务器自动提交；请使用 `svn status`/`svn diff` 核验改动）。"
+        )
+    if not commit_enabled:
+        return (
+            "严禁执行 `git commit`、`git push`、`git switch`、`git checkout <branch>`、`git reset`、"
+            "`git rebase` 或任何切换分支、移动 HEAD 及远程写操作（当前为 `--no-commit` 本地推进模式，"
+            "外层脚本验证通过后保留本地改动不自动提交）。"
+        )
+    if scoped:
+        return (
+            "严禁执行 `git commit`、`git push`、`git switch`、`git checkout <branch>`、`git reset`、"
+            "`git rebase` 或对作用域外文件执行 `git checkout --`/`git restore`/`git add`（本地提交统一由外层脚本"
+            "仅针对本阶段作用域内变更执行定向提交，绝不触碰作用域外未提交改动）。"
+        )
+    return (
+        "严禁执行 `git commit`、`git push`、`git switch`、`git checkout <branch>`、`git reset`、"
+        "`git rebase` 或任何切换分支、移动 HEAD 及远程写操作（本地提交统一由外层脚本在独立复验后执行）。"
+    )
 
 
 def render_stage_prompt(
@@ -1325,17 +2477,34 @@ def render_stage_prompt(
     handoff_template_path: Path,
     recent_commits: str,
     retry_notice: str = "",
+    handoff_dir: str = "docs/handoff",
+    vcs_type: str = "git",
+    commit_enabled: bool = True,
+    scope_paths: list[str] | None = None,
+    ignored_dirty_count: int = 0,
 ) -> str:
     template = template_path.read_text(encoding="utf-8")
+    scope_notice = build_scope_notice(
+        scope_paths or [], roadmap_rel, handoff_dir, ignored_dirty_count=ignored_dirty_count
+    )
+    commit_policy_notice = build_commit_policy_notice(
+        vcs_type, commit_enabled, scoped=bool(scope_paths)
+    )
+    vcs_diff_cmd = "svn diff" if vcs_type == "svn" else "git diff"
     replacements = {
         "{stage_id}": stage.stage_id,
         "{stage_line}": stage.line,
         "{roadmap_path}": roadmap_rel,
         "{architecture_path}": architecture_rel or "（无全局架构契约文件）",
         "{stage_spec_path}": stage.spec_path or "（无独立 Spec，以 Roadmap 阶段描述为准）",
+        "{handoff_dir}": handoff_dir or "docs/handoff",
         "{prev_handoff_path}": prev_handoff_rel,
         "{handoff_template_path}": str(handoff_template_path),
         "{recent_commits}": recent_commits,
+        "{vcs_type}": vcs_type.upper(),
+        "{vcs_diff_cmd}": vcs_diff_cmd,
+        "{scope_notice}": scope_notice,
+        "{commit_policy_notice}": commit_policy_notice,
         "{retry_notice}": retry_notice.strip(),
     }
     rendered = template
@@ -1344,13 +2513,21 @@ def render_stage_prompt(
     return rendered
 
 
-def build_dirty_resume_notice(reason: str, changed_files: list[str]) -> str:
+def build_dirty_resume_notice(
+    reason: str,
+    changed_files: list[str],
+    *,
+    vcs_type: str = "git",
+    scoped: bool = False,
+) -> str:
     preview = ", ".join(changed_files[:10])
     if len(changed_files) > 10:
         preview += f" 等共 {len(changed_files)} 个文件"
+    status_hint = "`svn status` 和 `svn diff`" if vcs_type == "svn" else "`git status` 和 `git diff --stat`"
+    scope_hint = "（仅处理本模块作用域内文件，切勿触碰作用域外改动）" if scoped else ""
     return (
-        f"> 【重试接续提醒】本阶段上一轮因「{reason}」中途中断，当前工作区已保留半成品改动（{preview}）。\n"
-        "> 请先运行 `git status` 和 `git diff --stat` 盘点已有进展，在现有基础上继续补全并完成验证，"
+        f"> 【重试接续提醒】当前工作区存在已有改动（原因：{reason}；涉及：{preview}）。\n"
+        f"> 请先运行 {status_hint} 盘点已有进展{scope_hint}，在现有基础上继续补全并完成验证，"
         "切勿重复覆盖或盲目回滚有效代码。"
     )
 
@@ -1934,13 +3111,81 @@ def build_commit_message(raw_title: str, stage_id: str, handoff_doc: str) -> tup
     return title, body
 
 
-def commit_stage_changes(repo: Path, raw_title: str, stage_id: str, handoff_doc: str) -> tuple[str, str]:
-    add_proc = run_git(repo, ["add", "-A"])
-    if add_proc.returncode != 0:
-        raise RuntimeError(f"git add -A 失败：{add_proc.stderr.strip()}")
-
+def commit_stage_changes(
+    repo: Path,
+    raw_title: str,
+    stage_id: str,
+    handoff_doc: str,
+    *,
+    scoped_files: list[str] | None = None,
+    has_head: bool = True,
+) -> tuple[str, str]:
     title, body = build_commit_message(raw_title, stage_id, handoff_doc)
-    commit_proc = run_git(repo, ["commit", "-m", title, "-m", body])
+    if scoped_files is None:
+        add_proc = run_git(repo, ["add", "-A"])
+        if add_proc.returncode != 0:
+            raise RuntimeError(f"git add -A 失败：{add_proc.stderr.strip()}")
+        commit_proc = run_git(repo, ["commit", "-m", title, "-m", body])
+    else:
+        targets = list(dict.fromkeys(_normalize_vcs_path(p) for p in scoped_files if _normalize_vcs_path(p)))
+        if not targets:
+            raise RuntimeError("作用域定向提交失败：无可提交文件列表")
+        use_stdin = sum(len(p) + 1 for p in targets) > 12000
+        nul_payload = ("\x00".join(targets) + "\x00").encode("utf-8") if use_stdin else None
+        if use_stdin:
+            add_proc = run_git(
+                repo,
+                ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                input_bytes=nul_payload,
+                literal_pathspecs=True,
+            )
+        else:
+            add_proc = run_git(repo, ["add", "-A", "--", *targets], literal_pathspecs=True)
+        if add_proc.returncode != 0:
+            raise RuntimeError(f"git add（作用域定向）失败：{add_proc.stderr.strip()}")
+
+        if has_head:
+            if use_stdin:
+                commit_proc = run_git(
+                    repo,
+                    [
+                        "commit",
+                        "--only",
+                        "-m",
+                        title,
+                        "-m",
+                        body,
+                        "--pathspec-from-file=-",
+                        "--pathspec-file-nul",
+                    ],
+                    input_bytes=nul_payload,
+                    literal_pathspecs=True,
+                )
+            else:
+                commit_proc = run_git(
+                    repo,
+                    ["commit", "--only", "-m", title, "-m", body, "--", *targets],
+                    literal_pathspecs=True,
+                )
+        else:
+            staged_proc = run_git(repo, ["diff", "--cached", "--name-only", "-z"])
+            if staged_proc.returncode != 0:
+                raise RuntimeError(
+                    f"初始提交前检查暂存区失败：{staged_proc.stderr.strip() or staged_proc.stdout.strip()}"
+                )
+            staged_files = [
+                _normalize_vcs_path(p)
+                for p in staged_proc.stdout.split("\x00")
+                if _normalize_vcs_path(p)
+            ]
+            target_set = {_path_cmp_key(p) for p in targets}
+            leaked = [p for p in staged_files if _path_cmp_key(p) not in target_set]
+            if leaked:
+                raise RuntimeError(
+                    f"初始提交前暂存区存在作用域外文件，拒绝混入提交：{', '.join(leaked[:5])}"
+                )
+            commit_proc = run_git(repo, ["commit", "-m", title, "-m", body])
+
     if commit_proc.returncode != 0:
         raise RuntimeError(
             f"git commit 失败：{commit_proc.stderr.strip() or commit_proc.stdout.strip()}"
@@ -2070,19 +3315,33 @@ def load_repo_config(repo: Path, config_path: str | None = None) -> tuple[dict[s
     normalized: dict[str, Any] = dict(config)
     for key, value in config.items():
         match key:
-            case "roadmap" | "model":
+            case "roadmap" | "model" | "handoff_dir":
                 valid = isinstance(value, str) and bool(value.strip())
-                expected = "非空字符串"
+                if valid and key == "handoff_dir":
+                    valid = normalize_forbid_path(value) is not None
+                expected = "非空有效相对路径" if key == "handoff_dir" else "非空字符串"
+            case "vcs":
+                valid = isinstance(value, str) and value.strip().lower() in VCS_TYPES
+                if valid:
+                    normalized[key] = value.strip().lower()
+                expected = "以下值之一：" + "、".join(VCS_TYPES)
+            case "no_commit":
+                valid = type(value) is bool
+                expected = "布尔值"
             case "default_verify_cmd":
                 valid = isinstance(value, str)
                 expected = "字符串"
-            case "forbid_paths" | "protected_branches" | "allow_branches":
+            case "forbid_paths" | "scope_paths" | "protected_branches" | "allow_branches":
                 valid = isinstance(value, list) and all(
                     isinstance(item, str) and item.strip() for item in value
                 )
-                if valid and key == "forbid_paths":
+                if valid and key in ("forbid_paths", "scope_paths"):
                     valid = all(normalize_forbid_path(item) is not None for item in value)
-                expected = "非空有效相对路径组成的数组" if key == "forbid_paths" else "非空有效字符串组成的数组"
+                expected = (
+                    "非空有效相对路径组成的数组"
+                    if key in ("forbid_paths", "scope_paths")
+                    else "非空有效字符串组成的数组"
+                )
             case "max_stages":
                 valid = type(value) is int and 1 <= value <= MAX_STAGES_HARD_LIMIT
                 expected = f"1 到 {MAX_STAGES_HARD_LIMIT} 之间的整数"
@@ -2112,7 +3371,9 @@ def merge_runtime_config(args: argparse.Namespace, config: dict[str, Any]) -> ar
     merged = argparse.Namespace(**vars(args))
     for key, default in RUNTIME_DEFAULTS.items():
         cli_val = getattr(args, key, None)
-        if cli_val is None:
+        if key == "no_commit":
+            setattr(merged, key, bool(cli_val) or bool(config.get("no_commit", False)))
+        elif cli_val is None:
             setattr(merged, key, config.get(key, default))
         elif key == "max_duration":
             setattr(merged, key, parse_duration_seconds(cli_val, allow_disable=True))
@@ -2128,16 +3389,21 @@ def merge_runtime_config(args: argparse.Namespace, config: dict[str, Any]) -> ar
 
 
 def check_branch_policy(
-    branch: str, protected_branches: list[str], allow_branches: list[str], allow_main: bool
+    branch: str,
+    protected_branches: list[str],
+    allow_branches: list[str],
+    allow_main: bool,
+    *,
+    commit_enabled: bool = True,
 ) -> str:
-    if branch == "HEAD":
+    if commit_enabled and branch == "HEAD":
         return "当前处于游离 HEAD（detached HEAD）状态，请先切换到具体分支后再运行。"
     for pat in protected_branches:
         if fnmatch.fnmatchcase(branch, pat):
             if pat == branch:
-                return f"当前位于项目受保护分支 '{branch}'，禁止自动提交。"
-            return f"当前位于项目受保护分支 '{branch}'（命中规则 '{pat}'），禁止自动提交。"
-    if branch.casefold() in PROTECTED_BRANCHES and not allow_main:
+                return f"当前位于项目受保护分支 '{branch}'，禁止自动推进。"
+            return f"当前位于项目受保护分支 '{branch}'（命中规则 '{pat}'），禁止自动推进。"
+    if commit_enabled and branch.casefold() in PROTECTED_BRANCHES and not allow_main:
         return f"当前位于受保护分支 '{branch}'，请切换分支或显式传入 --allow-main。"
     if allow_branches and not any(fnmatch.fnmatchcase(branch, pat) for pat in allow_branches):
         return f"分支 '{branch}' 未命中白名单：{', '.join(allow_branches)}"
@@ -2441,16 +3707,40 @@ def _is_stage_pending_in_visible(visible_text: str, stage_id: str) -> bool:
     return any(match.group("id").strip() == stage_id for match in STAGE_PENDING_RE.finditer(visible_text))
 
 
-def _reconcile_dirty_roadmap(
-    repo: Path, roadmap_path: Path, roadmap_rel: str, meta: RoadmapMeta
-) -> tuple[str, str]:
+def _read_head_roadmap_strict(repo: Path, roadmap_rel: str) -> str | None:
+    """严格读取 HEAD 中的 Roadmap：未建立 HEAD 或该文件未在 HEAD 追踪时返回 None，读取失败一律抛异常（fail-closed）。"""
+    if not get_head_commit(repo):
+        return None
+    tree_proc = run_git(
+        repo,
+        ["ls-tree", "--name-only", "HEAD", "--", roadmap_rel],
+        literal_pathspecs=True,
+    )
+    if tree_proc.returncode != 0:
+        raise RuntimeError(
+            f"检查 HEAD 是否追踪 {roadmap_rel} 失败（exit={tree_proc.returncode}）："
+            f"{tree_proc.stderr.strip() or tree_proc.stdout.strip()}"
+        )
+    if not tree_proc.stdout.strip():
+        return None
     snapshot = run_git(repo, ["show", f"HEAD:{roadmap_rel}"])
     if snapshot.returncode == 124:
         raise RuntimeError("读取 HEAD Roadmap 超时")
     if snapshot.returncode != 0:
+        raise RuntimeError(
+            f"读取 HEAD:{roadmap_rel} 失败（exit={snapshot.returncode}）："
+            f"{snapshot.stderr.strip() or snapshot.stdout.strip()}"
+        )
+    return snapshot.stdout
+
+
+def _reconcile_dirty_roadmap(
+    repo: Path, roadmap_path: Path, roadmap_rel: str, meta: RoadmapMeta
+) -> tuple[str, str]:
+    head_text = _read_head_roadmap_strict(repo, roadmap_rel)
+    if head_text is None:
         return "", ""
 
-    head_text = snapshot.stdout
     if meta.next_stage.state == "blocked_existing":
         return "", head_text
 
@@ -2497,23 +3787,33 @@ def _reconcile_dirty_roadmap(
 def _run_dry_run(
     *,
     args: argparse.Namespace,
+    vcs: VcsInfo,
     repo: Path,
     roadmap_path: Path,
     roadmap_rel: str,
+    handoff_dir: str,
+    scope_paths: list[str],
+    commit_enabled: bool,
     prompt_template_path: Path,
     handoff_template_path: Path,
     branch: str,
     protected_branches: list[str],
     allow_branches: list[str],
     config_verify: str,
-    initial_changed: list[str],
+    in_scope_dirty: list[str],
+    out_of_scope_dirty: list[str],
     report: dict[str, Any],
     pipeline_started: float,
     clock_fn: Callable[[], float],
 ) -> tuple[int, dict[str, Any]]:
     report["branch_policy_warning"] = check_branch_policy(
-        branch, protected_branches, allow_branches, bool(getattr(args, "allow_main", False))
+        branch,
+        protected_branches,
+        allow_branches,
+        bool(getattr(args, "allow_main", False)),
+        commit_enabled=commit_enabled,
     )
+    report["ignored_dirty_count"] = len(out_of_scope_dirty)
     try:
         roadmap_text = roadmap_path.read_text(encoding="utf-8")
         meta = parse_roadmap_text(repo, roadmap_path, roadmap_text)
@@ -2526,7 +3826,7 @@ def _run_dry_run(
         )
         resume_reason, _ = (
             _reconcile_dirty_roadmap(repo, roadmap_path, roadmap_rel, meta)
-            if initial_changed
+            if (vcs.vcs_type == "git" and commit_enabled and in_scope_dirty)
             else ("", "")
         )
     except (RuntimeError, OSError, UnicodeDecodeError) as exc:
@@ -2547,8 +3847,13 @@ def _run_dry_run(
         return 0, report
 
     retry_notice = (
-        build_dirty_resume_notice(resume_reason or "工作区存在历史半成品（--resume-dirty）", initial_changed)
-        if initial_changed
+        build_dirty_resume_notice(
+            resume_reason or "工作区作用域内存在历史半成品（--resume-dirty）",
+            in_scope_dirty,
+            vcs_type=vcs.vcs_type,
+            scoped=bool(scope_paths),
+        )
+        if in_scope_dirty
         else ""
     )
     prompt = render_stage_prompt(
@@ -2556,10 +3861,15 @@ def _run_dry_run(
         stage=stage,
         roadmap_rel=roadmap_rel,
         architecture_rel=meta.architecture_path,
-        prev_handoff_rel=find_latest_handoff(repo),
+        prev_handoff_rel=find_latest_handoff(repo, handoff_dir),
         handoff_template_path=handoff_template_path,
-        recent_commits=get_recent_commits(repo),
+        recent_commits=get_vcs_recent_commits(vcs),
         retry_notice=retry_notice,
+        handoff_dir=handoff_dir,
+        vcs_type=vcs.vcs_type,
+        commit_enabled=commit_enabled,
+        scope_paths=scope_paths,
+        ignored_dirty_count=len(out_of_scope_dirty),
     )
     verify_cmd, verify_skip_reason = resolve_verify_spec(
         getattr(args, "verify_cmd", None), stage, meta, config_verify
@@ -2588,8 +3898,11 @@ def _validate_roadmap_baseline_integrity(
     initial_default_verify_cmd: str,
     initial_plan_flags: dict[str, bool],
     initial_checkpoint_flags: dict[str, bool],
+    repo: Path | None = None,
+    initial_header_scope_paths: list[str] | None = None,
+    initial_header_handoff_dir: str | None = None,
 ) -> str:
-    """校验阶段执行后 Roadmap.md 未破坏启动基线：防重复 ID、防未闭合围栏、防改默认/行内验收命令、防删改 [CHECKPOINT]/[PLAN]、防注入未授权新阶段。"""
+    """校验阶段执行后 Roadmap.md 未破坏启动基线：防重复 ID、防未闭合围栏、防改默认/行内验收命令、防改作用域/交接目录、防删改 [CHECKPOINT]/[PLAN]、防注入未授权新阶段。"""
     if not roadmap_path.is_file():
         return ""
     try:
@@ -2615,6 +3928,22 @@ def _validate_roadmap_baseline_integrity(
             f"安全门禁拦截：{roadmap_rel} 头部默认验证命令被篡改"
             f"（基线 `{initial_default_verify_cmd or '<空>'}` -> 当前 `{cur_default_verify_cmd or '<空>'}`），禁止提交。"
         )
+
+    if repo is not None and initial_header_scope_paths is not None:
+        _, cur_scopes, cur_bad_scopes = _extract_header_scope_paths(repo, roadmap_path, visible_text)
+        if cur_bad_scopes or cur_scopes != initial_header_scope_paths:
+            return (
+                f"安全门禁拦截：{roadmap_rel} 头部作用范围被篡改"
+                f"（基线 `{initial_header_scope_paths}` -> 当前 `{cur_scopes or cur_bad_scopes}`），禁止提交。"
+            )
+
+    if repo is not None and initial_header_handoff_dir is not None:
+        _, cur_hd, cur_bad_hd = _extract_header_handoff_dir(repo, roadmap_path, visible_text)
+        if cur_bad_hd or cur_hd != initial_header_handoff_dir:
+            return (
+                f"安全门禁拦截：{roadmap_rel} 头部交接目录被篡改"
+                f"（基线 `{initial_header_handoff_dir or '<空>'}` -> 当前 `{cur_hd or cur_bad_hd or '<空>'}`），禁止提交。"
+            )
 
     stage_lines: dict[str, tuple[str, str]] = {}
     for raw_line in visible_text.splitlines():
@@ -2695,14 +4024,14 @@ def _check_stage_artifacts(
     payload_handoff_doc: str,
     changed_files: list[str],
     other_pending_before: set[str],
+    handoff_dir: str = "",
 ) -> tuple[str, str]:
     ok, handoff = validate_handoff_file(repo, payload_handoff_doc)
     if not ok:
         return "", handoff
-    if _is_case_insensitive_fs():
-        handoff_in_changed = handoff.casefold() in {p.casefold() for p in changed_files}
-    else:
-        handoff_in_changed = handoff in changed_files
+    if handoff_dir and not is_direct_child_of_dir(handoff, handoff_dir):
+        return "", f"交接文档必须直接位于目标交接目录 `{handoff_dir}/` 内，当前为：{handoff}"
+    handoff_in_changed = _path_cmp_key(handoff) in {_path_cmp_key(p) for p in changed_files}
     if not handoff_in_changed:
         return "", f"交接文档不属于本阶段变更：{handoff}"
     if not roadmap_path.is_file():
@@ -2721,10 +4050,16 @@ def _check_stage_artifacts(
 def _invoke_stage_worker(
     *,
     args: argparse.Namespace,
+    vcs: VcsInfo,
     repo: Path,
     stage: StageInfo,
     meta: RoadmapMeta,
     roadmap_rel: str,
+    handoff_dir: str,
+    scope_paths: list[str],
+    commit_enabled: bool,
+    ignored_dirty_count: int,
+    stage_start_snapshot: WorktreeSnapshot,
     prev_handoff: str,
     recent_commits: str,
     prompt_template_path: Path,
@@ -2753,6 +4088,11 @@ def _invoke_stage_worker(
         handoff_template_path=handoff_template_path,
         recent_commits=recent_commits,
         retry_notice=repair_notice,
+        handoff_dir=handoff_dir,
+        vcs_type=vcs.vcs_type,
+        commit_enabled=commit_enabled,
+        scope_paths=scope_paths,
+        ignored_dirty_count=ignored_dirty_count,
     )
     cmd = build_agy_command(
         agy_bin=args.agy_bin,
@@ -2772,9 +4112,19 @@ def _invoke_stage_worker(
 
     for transient_try in range(len(TRANSIENT_BACKOFF_SECONDS) + 1):
         if transient_try > 0:
-            dirty_now = get_changed_files(repo)
+            cur_snap = take_worktree_snapshot(
+                vcs,
+                scope_paths=scope_paths,
+                extra_allowed=[roadmap_rel, handoff_dir],
+            )
+            dirty_now = diff_snapshots(stage_start_snapshot, cur_snap)
             retry_notice = (
-                build_dirty_resume_notice(last_error, dirty_now)
+                build_dirty_resume_notice(
+                    last_error,
+                    dirty_now,
+                    vcs_type=vcs.vcs_type,
+                    scoped=bool(scope_paths),
+                )
                 if dirty_now
                 else f"> 【瞬态重试提醒】上一轮因「{last_error}」中断，请重新完成本阶段任务。"
             )
@@ -2787,6 +4137,11 @@ def _invoke_stage_worker(
                 handoff_template_path=handoff_template_path,
                 recent_commits=recent_commits,
                 retry_notice="\n".join(filter(None, (repair_notice, retry_notice))),
+                handoff_dir=handoff_dir,
+                vcs_type=vcs.vcs_type,
+                commit_enabled=commit_enabled,
+                scope_paths=scope_paths,
+                ignored_dirty_count=ignored_dirty_count,
             )
 
         attempt_tag = f"repair-try{transient_try + 1}" if verify_repair_used else f"try{transient_try + 1}"
@@ -2877,14 +4232,35 @@ def _invoke_stage_worker(
     return None, cli_meta, transient_retries_used, verify_repair_used, repair_notice, 1
 
 
+def _compute_stage_changed_files(
+    stage_start_snapshot: WorktreeSnapshot,
+    after_snapshot: WorktreeSnapshot,
+    *,
+    in_scope_dirty_for_stage: list[str],
+    commit_enabled: bool,
+) -> list[str]:
+    delta = diff_snapshots(stage_start_snapshot, after_snapshot)
+    if in_scope_dirty_for_stage and commit_enabled:
+        carried = [p for p in in_scope_dirty_for_stage if p in after_snapshot.status_map]
+        return list(dict.fromkeys(carried + delta))
+    return delta
+
+
 def _run_commit_gates_and_commit(
     *,
     args: argparse.Namespace,
+    vcs: VcsInfo,
     repo: Path,
     roadmap_path: Path,
     roadmap_rel: str,
+    handoff_dir: str,
+    scope_paths: list[str],
+    commit_enabled: bool,
+    has_out_of_scope_dirty: bool,
     stage: StageInfo,
     stage_start_head: str,
+    stage_start_snapshot: WorktreeSnapshot,
+    in_scope_dirty_for_stage: list[str],
     initial_branch: str,
     protected_branches: list[str],
     allow_branches: list[str],
@@ -2894,6 +4270,8 @@ def _run_commit_gates_and_commit(
     initial_default_verify_cmd: str,
     initial_plan_flags: dict[str, bool],
     initial_checkpoint_flags: dict[str, bool],
+    initial_header_scope_paths: list[str],
+    initial_header_handoff_dir: str,
     verify_cmd: str,
     verify_skip_reason: str,
     payload: dict[str, Any],
@@ -2903,16 +4281,21 @@ def _run_commit_gates_and_commit(
     report: dict[str, Any],
     verify_executor: Callable[[Path, str, int], ProcessResult],
 ) -> tuple[str, str, bool, str, int | None]:
-    """执行门禁 1–5 并在通过后完成本地提交。
+    """执行门禁 1–5 并在通过后完成本地提交（Git）或本地落盘确认（SVN / --no-commit）。
 
     返回 (outcome, handoff_info, verify_repair_used, repair_notice, halt_code)。
     outcome 为 'committed' | 'retry' | 'halt'。
     """
     # ===== 提交前门禁 1：状态与阶段一致性门禁 =====
-    if get_head_commit(repo) != stage_start_head:
+    head_targets = [roadmap_rel, *scope_paths]
+    if get_vcs_head_state(vcs, targets=head_targets) != stage_start_head:
         report["overall_status"] = "failed"
         report["stopped_stage_id"] = stage.stage_id
-        report["stopped_reason"] = "Worker 移动了阶段起始 HEAD，禁止提交。"
+        report["stopped_reason"] = (
+            "Worker 变更了 SVN 工作副本基线版本/URL，禁止继续。"
+            if vcs.vcs_type == "svn"
+            else "Worker 移动了阶段起始 HEAD，禁止提交。"
+        )
         return "halt", "", verify_repair_used, "", 1
     if payload["status"] == "all_done":
         report["overall_status"] = "failed"
@@ -2966,9 +4349,25 @@ def _run_commit_gates_and_commit(
         )
         return "halt", "", verify_repair_used, "", 1
 
-    # ===== 提交前门禁 2：变更非空与安全红线门禁 =====
-    changed_files = get_changed_files(repo)
-    policy_error = changed_files_error(changed_files, getattr(args, "forbid_path", None) or [])
+    # ===== 提交前门禁 2：变更非空、安全红线与模块作用域门禁 =====
+    snap_after_worker = take_worktree_snapshot(
+        vcs,
+        scope_paths=scope_paths,
+        extra_allowed=[roadmap_rel, handoff_dir],
+    )
+    changed_files = _compute_stage_changed_files(
+        stage_start_snapshot,
+        snap_after_worker,
+        in_scope_dirty_for_stage=in_scope_dirty_for_stage,
+        commit_enabled=commit_enabled,
+    )
+    policy_error = changed_files_error(
+        changed_files,
+        getattr(args, "forbid_path", None) or [],
+        scope_paths=scope_paths,
+        roadmap_rel=roadmap_rel,
+        handoff_dir=handoff_dir,
+    )
     if policy_error:
         report["overall_status"] = "failed"
         report["stopped_stage_id"] = stage.stage_id
@@ -2984,6 +4383,7 @@ def _run_commit_gates_and_commit(
         payload_handoff_doc=payload["handoff_doc"],
         changed_files=changed_files,
         other_pending_before=other_pending_before,
+        handoff_dir=handoff_dir,
     )
     if gate_msg:
         if not verify_repair_used:
@@ -3009,6 +4409,9 @@ def _run_commit_gates_and_commit(
         initial_default_verify_cmd=initial_default_verify_cmd,
         initial_plan_flags=initial_plan_flags,
         initial_checkpoint_flags=initial_checkpoint_flags,
+        repo=repo,
+        initial_header_scope_paths=initial_header_scope_paths,
+        initial_header_handoff_dir=initial_header_handoff_dir,
     )
     if baseline_err:
         report["overall_status"] = "failed"
@@ -3052,19 +4455,44 @@ def _run_commit_gates_and_commit(
             )
             return "halt", "", verify_repair_used, "", 1
 
-    # ===== 提交前门禁 5：分支保护与本地提交 =====
-    cur_branch = get_current_branch(repo)
+    # ===== 提交前门禁 5：分支/基线保护与收尾提交 =====
+    cur_branch = get_vcs_branch(vcs)
     reason = check_branch_policy(
-        cur_branch, protected_branches, allow_branches, bool(getattr(args, "allow_main", False))
+        cur_branch,
+        protected_branches,
+        allow_branches,
+        bool(getattr(args, "allow_main", False)),
+        commit_enabled=commit_enabled,
     )
     if not reason and cur_branch != initial_branch:
-        reason = f"分支已从启动分支 '{initial_branch}' 切换为 '{cur_branch}'，禁止提交。"
-    if not reason and get_head_commit(repo) != stage_start_head:
-        reason = "阶段起始 HEAD 已改变，禁止提交。"
+        reason = f"分支/路径已从启动态 '{initial_branch}' 切换为 '{cur_branch}'，禁止继续。"
+    if not reason and get_vcs_head_state(vcs, targets=head_targets) != stage_start_head:
+        reason = (
+            "阶段起始 SVN 基线版本/URL 已改变，禁止继续。"
+            if vcs.vcs_type == "svn"
+            else "阶段起始 HEAD 已改变，禁止提交。"
+        )
     final_changed: list[str] = []
+    final_snap: WorktreeSnapshot | None = None
     if not reason:
-        final_changed = get_changed_files(repo)
-        reason = changed_files_error(final_changed, getattr(args, "forbid_path", None) or [])
+        final_snap = take_worktree_snapshot(
+            vcs,
+            scope_paths=scope_paths,
+            extra_allowed=[roadmap_rel, handoff_dir],
+        )
+        final_changed = _compute_stage_changed_files(
+            stage_start_snapshot,
+            final_snap,
+            in_scope_dirty_for_stage=in_scope_dirty_for_stage,
+            commit_enabled=commit_enabled,
+        )
+        reason = changed_files_error(
+            final_changed,
+            getattr(args, "forbid_path", None) or [],
+            scope_paths=scope_paths,
+            roadmap_rel=roadmap_rel,
+            handoff_dir=handoff_dir,
+        )
         if not reason:
             handoff_info, reason = _check_stage_artifacts(
                 repo=repo,
@@ -3074,6 +4502,7 @@ def _run_commit_gates_and_commit(
                 payload_handoff_doc=payload["handoff_doc"],
                 changed_files=final_changed,
                 other_pending_before=other_pending_before,
+                handoff_dir=handoff_dir,
             )
         if not reason:
             reason = _validate_roadmap_baseline_integrity(
@@ -3085,6 +4514,9 @@ def _run_commit_gates_and_commit(
                 initial_default_verify_cmd=initial_default_verify_cmd,
                 initial_plan_flags=initial_plan_flags,
                 initial_checkpoint_flags=initial_checkpoint_flags,
+                repo=repo,
+                initial_header_scope_paths=initial_header_scope_paths,
+                initial_header_handoff_dir=initial_header_handoff_dir,
             )
     if reason:
         report["overall_status"] = "failed"
@@ -3092,15 +4524,43 @@ def _run_commit_gates_and_commit(
         report["stopped_reason"] = f"提交前门禁：{reason}"
         return "halt", "", verify_repair_used, "", 1
 
-    short_hash, final_title = commit_stage_changes(
-        repo,
-        payload["commit_message"],
-        stage.stage_id,
-        handoff_info,
-    )
+    if commit_enabled:
+        use_scoped_commit = bool(scope_paths or has_out_of_scope_dirty)
+        if use_scoped_commit and final_snap is not None:
+            commit_targets = [p for p in final_changed if p in final_snap.status_map]
+            short_hash, final_title = commit_stage_changes(
+                repo,
+                payload["commit_message"],
+                stage.stage_id,
+                handoff_info,
+                scoped_files=commit_targets,
+                has_head=bool(stage_start_head),
+            )
+        else:
+            short_hash, final_title = commit_stage_changes(
+                repo,
+                payload["commit_message"],
+                stage.stage_id,
+                handoff_info,
+            )
+        committed = True
+    else:
+        short_hash = ""
+        final_title, _ = build_commit_message(payload["commit_message"], stage.stage_id, handoff_info)
+        committed = False
+
+    touched_existing = report.setdefault("touched_files", [])
+    seen_touched = {_path_cmp_key(p) for p in touched_existing}
+    for item_path in final_changed:
+        key = _path_cmp_key(item_path)
+        if key not in seen_touched:
+            seen_touched.add(key)
+            touched_existing.append(item_path)
+
     stage_record = {
         "stage_id": stage.stage_id,
         "commit_hash": short_hash,
+        "committed": committed,
         "commit_message": final_title,
         "handoff_doc": handoff_info,
         "summary": payload["summary"],
@@ -3109,14 +4569,79 @@ def _run_commit_gates_and_commit(
         "verify_status": "passed" if verify_passed else "skipped",
         "verify_skip_reason": "" if verify_cmd else verify_skip_reason,
         "changed_count": len(final_changed),
+        "changed_files": final_changed,
         "conversation_id": cli_meta.get("conversation_id", ""),
     }
     report["stages_committed"].append(stage_record)
+    hash_label = short_hash if committed else f"uncommitted({vcs.vcs_type})"
     safe_print(
-        f"[DONE] {stage.stage_id} -> {short_hash} | {final_title} | handoff: {handoff_info}",
+        f"[DONE] {stage.stage_id} -> {hash_label} | {final_title} | handoff: {handoff_info}",
         flush=True,
     )
     return "committed", handoff_info, verify_repair_used, "", None
+
+
+def _resolve_roadmap_path_safely(repo: Path, raw_roadmap: str) -> tuple[Path, str]:
+    repo_root = repo.resolve()
+    cleaned = raw_roadmap.strip().strip('"').strip("'")
+    if not cleaned:
+        raise ValueError("--roadmap 不能为空")
+    raw_path = Path(cleaned)
+    if raw_path.is_absolute():
+        try:
+            raw_rel_parts = raw_path.relative_to(repo_root).parts
+        except ValueError:
+            try:
+                raw_rel_parts = raw_path.relative_to(repo).parts
+            except ValueError:
+                raw_rel_parts = ()
+        if raw_rel_parts:
+            cur = repo_root
+            for part in raw_rel_parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    cur = cur.parent
+                    try:
+                        cur.relative_to(repo_root)
+                    except ValueError as exc:
+                        raise ValueError(f"Roadmap 越出仓库目录：{cleaned}") from exc
+                    continue
+                cur = cur / part
+                if _is_reparse_or_symlink(cur):
+                    raise ValueError(f"Roadmap 路径不能包含符号链接或重解析点：{cleaned}")
+        elif _is_reparse_or_symlink(raw_path):
+            raise ValueError(f"Roadmap 路径不能包含符号链接或重解析点：{cleaned}")
+        resolved = raw_path.resolve()
+    else:
+        rel_clean = normalize_rel_path(cleaned)
+        cur = repo_root
+        for part in Path(rel_clean).parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                cur = cur.parent
+                try:
+                    cur.relative_to(repo_root)
+                except ValueError as exc:
+                    raise ValueError(f"Roadmap 越出仓库目录：{cleaned}") from exc
+                continue
+            cur = cur / part
+            if _is_reparse_or_symlink(cur):
+                raise ValueError(f"Roadmap 路径不能包含符号链接或重解析点：{cleaned}")
+        resolved = (repo_root / rel_clean).resolve()
+
+    try:
+        canonical_rel = resolved.relative_to(repo_root).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"Roadmap 越出仓库目录：{resolved}") from exc
+
+    cur = repo_root
+    for part in Path(canonical_rel).parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise ValueError(f"Roadmap 路径不能包含符号链接或重解析点：{canonical_rel}")
+    return resolved, canonical_rel
 
 
 def run_roadmap_pipeline(
@@ -3139,10 +4664,17 @@ def run_roadmap_pipeline(
     report: dict[str, Any] = {
         "overall_status": "failed",
         "repo": str(repo),
+        "wc_root": str(repo),
+        "vcs": "",
+        "commit_enabled": True,
         "roadmap": "",
+        "handoff_dir": "",
+        "scope_paths": [],
+        "ignored_dirty_count": 0,
         "config_path": "",
         "branch": "",
         "stages_committed": [],
+        "touched_files": [],
         "stopped_stage_id": "",
         "stopped_reason": "",
         "log_files": [],
@@ -3150,7 +4682,8 @@ def run_roadmap_pipeline(
         "elapsed_seconds": 0.0,
     }
 
-    if not getattr(args, "lint", False):
+    is_readonly_cmd = bool(getattr(args, "lint", False) or getattr(args, "list_roadmaps", False))
+    if not is_readonly_cmd:
         if os.environ.get("ROADMAP_RUNNER_ACTIVE") == "1":
             report["stopped_reason"] = (
                 "防递归拦截：检测到 ROADMAP_RUNNER_ACTIVE=1，严禁在自动推进 Worker 内再次启动 roadmap-runner。"
@@ -3175,16 +4708,39 @@ def run_roadmap_pipeline(
     raw_cli_mode = getattr(args, "mode", None)
     raw_cli_skip = bool(getattr(args, "dangerously_skip_permissions", False))
     inherit_host = bool(getattr(args, "inherit_host_permissions", False))
+    raw_cli_vcs = getattr(args, "vcs", None)
+    raw_cli_handoff_dir = getattr(args, "handoff_dir", None)
+    svn_bin = getattr(args, "svn_bin", "svn") or "svn"
 
     try:
-        toplevel = get_git_toplevel(repo)
-        if repo != toplevel:
-            raise ValueError(f"请传入仓库根目录：{toplevel}")
         config, report["config_path"] = load_repo_config(repo, getattr(args, "config", None))
         args = merge_runtime_config(args, config)
+        vcs = detect_vcs(repo, raw_cli_vcs or args.vcs, svn_bin=svn_bin)
     except (RuntimeError, ValueError) as exc:
         report["stopped_reason"] = str(exc)
         return 1, report
+
+    report["vcs"] = vcs.vcs_type
+    report["wc_root"] = str(vcs.wc_root)
+    commit_enabled = vcs.vcs_type == "git" and not bool(getattr(args, "no_commit", False))
+    report["commit_enabled"] = commit_enabled
+
+    if getattr(args, "list_roadmaps", False):
+        try:
+            report["branch"] = get_vcs_branch(vcs)
+            discovered = discover_roadmaps(
+                repo,
+                config_roadmap=config.get("roadmap", ""),
+                config_scopes=config.get("scope_paths", []),
+                config_handoff_dir=config.get("handoff_dir"),
+            )
+        except (RuntimeError, OSError) as exc:
+            report["stopped_reason"] = str(exc)
+            return 1, report
+        report["roadmaps"] = discovered
+        report["overall_status"] = "roadmaps_listed"
+        report["elapsed_seconds"] = round(max(0.0, clock_fn() - pipeline_started), 3)
+        return 0, report
 
     resolved_mode, resolved_skip, perm_source = resolve_permissions(
         raw_cli_mode,
@@ -3205,12 +4761,10 @@ def run_roadmap_pipeline(
     protected_branches = config.get("protected_branches", [])
     allow_branches = config.get("allow_branches", [])
     config_verify = config.get("default_verify_cmd", "")
-    roadmap_rel = normalize_rel_path(args.roadmap)
-    roadmap_path = (repo / roadmap_rel).resolve()
     try:
-        roadmap_rel = roadmap_path.relative_to(repo).as_posix()
-    except ValueError:
-        report["stopped_reason"] = f"Roadmap 越出仓库目录：{roadmap_path}"
+        roadmap_path, roadmap_rel = _resolve_roadmap_path_safely(repo, args.roadmap)
+    except ValueError as exc:
+        report["stopped_reason"] = str(exc)
         return 1, report
     report["roadmap"] = roadmap_rel
     if args.timeout <= 0:
@@ -3231,15 +4785,29 @@ def run_roadmap_pipeline(
         return 1, report
 
     if getattr(args, "lint", False):
-        report["branch"] = get_current_branch(repo)
         try:
+            report["branch"] = get_vcs_branch(vcs)
+            lint_probe_meta = parse_roadmap(repo, roadmap_path)
+            cli_scopes = getattr(args, "scope", None) or []
+            report["scope_paths"] = resolve_scope_paths(
+                cli_scopes=cli_scopes,
+                header_scopes=lint_probe_meta.scope_paths,
+                config_scopes=config.get("scope_paths", []),
+            )
+            report["handoff_dir"] = resolve_handoff_dir(
+                repo,
+                roadmap_rel,
+                cli_handoff_dir=raw_cli_handoff_dir,
+                header_handoff_dir=lint_probe_meta.handoff_dir,
+                config_handoff_dir=config.get("handoff_dir"),
+            )
             lint_result = lint_roadmap(
                 repo,
                 roadmap_path,
                 config_verify_cmd=config_verify,
                 cli_verify_cmd=getattr(args, "verify_cmd", None),
             )
-        except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+        except (RuntimeError, ValueError, OSError, UnicodeDecodeError) as exc:
             report["stopped_reason"] = str(exc)
             return 1, report
         report["lint"] = lint_result
@@ -3253,6 +4821,69 @@ def run_roadmap_pipeline(
         report["overall_status"] = "lint_passed"
         return 0, report
 
+    dry_run = bool(getattr(args, "dry_run", False))
+    allow_main = bool(getattr(args, "allow_main", False))
+    resume_dirty = bool(getattr(args, "resume_dirty", False))
+
+    try:
+        work_roadmap_text = roadmap_path.read_text(encoding="utf-8")
+        work_visible_text, work_unclosed_line = _strip_fenced_code_blocks_with_state(work_roadmap_text)
+        if work_unclosed_line is not None:
+            raise ValueError(
+                f"{roadmap_rel} 第 {work_unclosed_line} 行存在未闭合围栏代码块，请先修复后再运行。"
+            )
+        _validate_roadmap_header_contracts(repo, roadmap_path, work_visible_text, roadmap_rel)
+        work_meta = parse_roadmap_text(repo, roadmap_path, work_visible_text)
+
+        trusted_roadmap_text = work_roadmap_text
+        trusted_visible_text = work_visible_text
+        trusted_meta = work_meta
+        if vcs.vcs_type == "git" and commit_enabled and resume_dirty:
+            head_text = _read_head_roadmap_strict(repo, roadmap_rel)
+            if head_text is not None:
+                head_visible, head_unclosed = _strip_fenced_code_blocks_with_state(head_text)
+                if head_unclosed is not None:
+                    raise ValueError(
+                        f"HEAD 中 {roadmap_rel} 第 {head_unclosed} 行存在未闭合围栏代码块，请先修复。"
+                    )
+                _validate_roadmap_header_contracts(repo, roadmap_path, head_visible, roadmap_rel)
+                head_meta = parse_roadmap_text(repo, roadmap_path, head_visible)
+                header_diffs: list[str] = []
+                if work_meta.default_verify_cmd != head_meta.default_verify_cmd:
+                    header_diffs.append("默认验证命令")
+                if work_meta.scope_paths != head_meta.scope_paths:
+                    header_diffs.append("作用范围")
+                if work_meta.handoff_dir != head_meta.handoff_dir:
+                    header_diffs.append("交接目录")
+                if header_diffs:
+                    raise ValueError(
+                        f"--resume-dirty 校验失败：工作区 {roadmap_rel} 的头部安全元数据（{'、'.join(header_diffs)}）"
+                        "与 HEAD 基线不一致，拒绝在未核验情况下继续推进；请先恢复头部或人工提交后再运行。"
+                    )
+                trusted_roadmap_text = head_text
+                trusted_visible_text = head_visible
+                trusted_meta = head_meta
+
+        cli_scopes = getattr(args, "scope", None) or []
+        scope_paths = resolve_scope_paths(
+            cli_scopes=cli_scopes,
+            header_scopes=trusted_meta.scope_paths,
+            config_scopes=config.get("scope_paths", []),
+        )
+        handoff_dir = resolve_handoff_dir(
+            repo,
+            roadmap_rel,
+            cli_handoff_dir=raw_cli_handoff_dir,
+            header_handoff_dir=trusted_meta.handoff_dir,
+            config_handoff_dir=config.get("handoff_dir"),
+        )
+    except (RuntimeError, ValueError, OSError, UnicodeDecodeError) as exc:
+        report["stopped_reason"] = str(exc)
+        return 1, report
+
+    report["scope_paths"] = scope_paths
+    report["handoff_dir"] = handoff_dir
+
     for req_file, label in (
         (schema_path, "JSON Schema"),
         (prompt_template_path, "Prompt 模板"),
@@ -3263,48 +4894,65 @@ def run_roadmap_pipeline(
             return 1, report
 
     try:
-        git_dir = get_git_dir(repo)
+        branch = get_vcs_branch(vcs)
     except RuntimeError as exc:
         report["stopped_reason"] = str(exc)
         return 1, report
 
-    branch = get_current_branch(repo)
     initial_branch = branch
     report["branch"] = branch
-    dry_run = bool(getattr(args, "dry_run", False))
-    allow_main = bool(getattr(args, "allow_main", False))
-    resume_dirty = bool(getattr(args, "resume_dirty", False))
 
     if dry_run:
         try:
-            initial_changed = get_changed_files(repo)
+            dry_snap = take_worktree_snapshot(
+                vcs,
+                scope_paths=scope_paths,
+                extra_allowed=[roadmap_rel, handoff_dir],
+            )
         except RuntimeError as exc:
             report["stopped_reason"] = str(exc)
             return 1, report
+        all_dirty = sorted(dry_snap.status_map.keys())
+        if scope_paths:
+            in_scope_dirty = [
+                p for p in all_dirty if is_path_in_effective_scope(p, scope_paths, roadmap_rel, handoff_dir)
+            ]
+            in_scope_set = set(in_scope_dirty)
+            out_of_scope_dirty = [p for p in all_dirty if p not in in_scope_set]
+        else:
+            in_scope_dirty = all_dirty
+            out_of_scope_dirty = []
         return _run_dry_run(
             args=args,
+            vcs=vcs,
             repo=repo,
             roadmap_path=roadmap_path,
             roadmap_rel=roadmap_rel,
+            handoff_dir=handoff_dir,
+            scope_paths=scope_paths,
+            commit_enabled=commit_enabled,
             prompt_template_path=prompt_template_path,
             handoff_template_path=handoff_template_path,
             branch=branch,
             protected_branches=protected_branches,
             allow_branches=allow_branches,
             config_verify=config_verify,
-            initial_changed=initial_changed,
+            in_scope_dirty=in_scope_dirty,
+            out_of_scope_dirty=out_of_scope_dirty,
             report=report,
             pipeline_started=pipeline_started,
             clock_fn=clock_fn,
         )
 
-    reason = check_branch_policy(branch, protected_branches, allow_branches, allow_main)
+    reason = check_branch_policy(
+        branch, protected_branches, allow_branches, allow_main, commit_enabled=commit_enabled
+    )
     if reason:
         report["stopped_reason"] = reason
         return 1, report
 
     try:
-        lock = RepoLock(git_dir)
+        lock = build_vcs_lock(vcs)
         lock.acquire()
     except RuntimeError as exc:
         report["lock_conflict"] = True
@@ -3319,45 +4967,71 @@ def run_roadmap_pipeline(
     current_stage_id = ""
     try:
         with _termination_signal_guard():
-            initial_changed = get_changed_files(repo)
-            if initial_changed and not resume_dirty:
-                report["stopped_reason"] = (
-                    f"启动前工作区不干净（检测到 {len(initial_changed)} 个未提交文件：{', '.join(initial_changed[:5])}）。"
-                    "请先人工清理/提交，或显式传入 --resume-dirty 续跑半成品。"
-                )
+            initial_snapshot = take_worktree_snapshot(
+                vcs,
+                scope_paths=scope_paths,
+                extra_allowed=[roadmap_rel, handoff_dir],
+            )
+            initial_all_dirty = sorted(initial_snapshot.status_map.keys())
+            if scope_paths:
+                in_scope_dirty = [
+                    p
+                    for p in initial_all_dirty
+                    if is_path_in_effective_scope(p, scope_paths, roadmap_rel, handoff_dir)
+                ]
+                in_scope_set = set(in_scope_dirty)
+                out_of_scope_dirty = [p for p in initial_all_dirty if p not in in_scope_set]
+            else:
+                in_scope_dirty = initial_all_dirty
+                out_of_scope_dirty = []
+            report["ignored_dirty_count"] = len(out_of_scope_dirty)
+
+            if in_scope_dirty and not resume_dirty:
+                if scope_paths:
+                    report["stopped_reason"] = (
+                        f"目标模块作用域内存在未提交改动（检测到 {len(in_scope_dirty)} 个文件："
+                        f"{', '.join(in_scope_dirty[:5])}；已隔离作用域外 {len(out_of_scope_dirty)} 个无关改动）。"
+                        "请先处理模块内改动，或显式传入 --resume-dirty 续跑。"
+                    )
+                else:
+                    report["stopped_reason"] = (
+                        f"启动前工作区不干净（检测到 {len(in_scope_dirty)} 个未提交文件：{', '.join(in_scope_dirty[:5])}）。"
+                        "请先人工清理/提交，或显式传入 --resume-dirty 续跑半成品；"
+                        "若这些改动属于其他模块，请通过 --scope 或 Roadmap 头部 `作用范围:` 限定独立模块作用域。"
+                    )
                 return 1, report
 
             report_writer = _IncrementalReportWriter(
-                getattr(args, "report_json", None), repo, git_dir, sleep_fn=sleep_fn
+                getattr(args, "report_json", None), vcs.wc_root, vcs.git_dir, sleep_fn=sleep_fn
             )
+            commit_label = (
+                "git-scoped"
+                if (commit_enabled and (scope_paths or out_of_scope_dirty))
+                else "git-all"
+                if commit_enabled
+                else f"none({vcs.vcs_type})"
+            )
+            scope_label = ",".join(scope_paths) if scope_paths else "<full-repo>"
             safe_print(
-                f"[START-RUN] branch={branch} | mode={args.mode} | "
+                f"[START-RUN] vcs={vcs.vcs_type} | branch={branch} | roadmap={roadmap_rel} | "
+                f"handoff_dir={handoff_dir} | scope={scope_label} | commit={commit_label} | "
+                f"ignored_dirty={len(out_of_scope_dirty)} | mode={args.mode} | "
                 f"skip_permissions={args.dangerously_skip_permissions} | perm_source={perm_source}",
                 flush=True,
             )
-            first_stage_dirty_resume = bool(initial_changed and resume_dirty)
+            first_stage_dirty_resume = bool(in_scope_dirty and resume_dirty)
 
-            initial_text = roadmap_path.read_text(encoding="utf-8")
-            if first_stage_dirty_resume:
-                head_snapshot = run_git(repo, ["show", f"HEAD:{roadmap_rel}"])
-                if head_snapshot.returncode == 0:
-                    initial_text = head_snapshot.stdout
-                elif head_snapshot.returncode == 124:
-                    raise RuntimeError("读取 HEAD Roadmap 超时")
-            initial_visible_text, initial_unclosed_line = _strip_fenced_code_blocks_with_state(initial_text)
-            if initial_unclosed_line is not None:
-                raise RuntimeError(
-                    f"{roadmap_rel} 第 {initial_unclosed_line} 行存在未闭合围栏代码块，请先修复后再运行。"
-                )
+            initial_visible_text = trusted_visible_text
             initial_dups = find_duplicate_stage_ids(initial_visible_text)
             if initial_dups:
                 dup_id, first_ln, second_ln = initial_dups[0]
                 raise RuntimeError(
                     f"{roadmap_rel} 存在重复 StageID `{dup_id}`（第 {first_ln} 行与第 {second_ln} 行），拒绝运行。"
                 )
-            initial_default_verify_cmd = parse_roadmap_text(
-                repo, roadmap_path, initial_visible_text
-            ).default_verify_cmd
+            initial_meta = trusted_meta
+            initial_default_verify_cmd = initial_meta.default_verify_cmd
+            initial_header_scope_paths = list(initial_meta.scope_paths)
+            initial_header_handoff_dir = initial_meta.handoff_dir
             initial_pending_ids: set[str] = set()
             initial_commands: dict[str, str] = {}
             initial_plan_flags: dict[str, bool] = {}
@@ -3372,9 +5046,10 @@ def run_roadmap_pipeline(
                 initial_checkpoint_flags[sid] = has_stage_flag(line_text, "CHECKPOINT")
 
             last_committed_handoff = ""
+            head_targets = [roadmap_rel, *scope_paths]
             for stage_index in range(args.max_stages):
                 current_stage_id = ""
-                stage_start_head = get_head_commit(repo)
+                stage_start_head = get_vcs_head_state(vcs, targets=head_targets)
                 roadmap_before_text = roadmap_path.read_text(encoding="utf-8")
                 roadmap_before_visible, before_unclosed = _strip_fenced_code_blocks_with_state(
                     roadmap_before_text
@@ -3392,7 +5067,7 @@ def run_roadmap_pipeline(
                 meta = parse_roadmap_text(repo, roadmap_path, roadmap_before_visible)
                 resume_reason, head_roadmap_text = (
                     _reconcile_dirty_roadmap(repo, roadmap_path, roadmap_rel, meta)
-                    if first_stage_dirty_resume
+                    if (first_stage_dirty_resume and vcs.vcs_type == "git" and commit_enabled)
                     else ("", "")
                 )
                 stage = meta.next_stage
@@ -3408,13 +5083,31 @@ def run_roadmap_pipeline(
                     report["overall_status"] = "all_done"
                     return 0, report
 
-                if stage_index > 0:
-                    pre_changed = get_changed_files(repo)
-                    if pre_changed:
+                stage_start_snapshot = (
+                    initial_snapshot
+                    if stage_index == 0
+                    else take_worktree_snapshot(
+                        vcs,
+                        scope_paths=scope_paths,
+                        extra_allowed=[roadmap_rel, handoff_dir],
+                    )
+                )
+                if stage_index > 0 and commit_enabled:
+                    pre_dirty_all = sorted(stage_start_snapshot.status_map.keys())
+                    pre_in_scope = (
+                        [
+                            p
+                            for p in pre_dirty_all
+                            if is_path_in_effective_scope(p, scope_paths, roadmap_rel, handoff_dir)
+                        ]
+                        if scope_paths
+                        else pre_dirty_all
+                    )
+                    if pre_in_scope:
                         report["overall_status"] = "failed"
                         report["stopped_stage_id"] = stage.stage_id
                         report["stopped_reason"] = (
-                            f"进入阶段 {stage.stage_id} 前工作区意外残留未提交变更：{', '.join(pre_changed[:5])}"
+                            f"进入阶段 {stage.stage_id} 前作用域内意外残留未提交变更：{', '.join(pre_in_scope[:5])}"
                         )
                         return 1, report
 
@@ -3441,9 +5134,14 @@ def run_roadmap_pipeline(
                     getattr(args, "verify_cmd", None), stage, meta, config_verify
                 )
                 repair_notice = ""
+                in_scope_dirty_for_stage: list[str] = []
                 if first_stage_dirty_resume:
+                    in_scope_dirty_for_stage = list(in_scope_dirty)
                     repair_notice = build_dirty_resume_notice(
-                        resume_reason or "上次中断残留半成品（--resume-dirty）", initial_changed
+                        resume_reason or "上次中断或前置阶段本地改动（--resume-dirty）",
+                        in_scope_dirty_for_stage,
+                        vcs_type=vcs.vcs_type,
+                        scoped=bool(scope_paths),
                     )
                     first_stage_dirty_resume = False
 
@@ -3464,9 +5162,9 @@ def run_roadmap_pipeline(
                     prev_handoff = (
                         last_committed_handoff
                         if last_committed_handoff and (repo / last_committed_handoff).is_file()
-                        else find_latest_handoff(repo)
+                        else find_latest_handoff(repo, handoff_dir)
                     )
-                    recent_commits = get_recent_commits(repo)
+                    recent_commits = get_vcs_recent_commits(vcs)
                     (
                         payload,
                         cli_meta,
@@ -3476,10 +5174,16 @@ def run_roadmap_pipeline(
                         worker_halt_code,
                     ) = _invoke_stage_worker(
                         args=args,
+                        vcs=vcs,
                         repo=repo,
                         stage=stage,
                         meta=meta,
                         roadmap_rel=roadmap_rel,
+                        handoff_dir=handoff_dir,
+                        scope_paths=scope_paths,
+                        commit_enabled=commit_enabled,
+                        ignored_dirty_count=len(out_of_scope_dirty),
+                        stage_start_snapshot=stage_start_snapshot,
                         prev_handoff=prev_handoff,
                         recent_commits=recent_commits,
                         prompt_template_path=prompt_template_path,
@@ -3507,11 +5211,18 @@ def run_roadmap_pipeline(
                         gate_halt_code,
                     ) = _run_commit_gates_and_commit(
                         args=args,
+                        vcs=vcs,
                         repo=repo,
                         roadmap_path=roadmap_path,
                         roadmap_rel=roadmap_rel,
+                        handoff_dir=handoff_dir,
+                        scope_paths=scope_paths,
+                        commit_enabled=commit_enabled,
+                        has_out_of_scope_dirty=bool(out_of_scope_dirty),
                         stage=stage,
                         stage_start_head=stage_start_head,
+                        stage_start_snapshot=stage_start_snapshot,
+                        in_scope_dirty_for_stage=in_scope_dirty_for_stage,
                         initial_branch=initial_branch,
                         protected_branches=protected_branches,
                         allow_branches=allow_branches,
@@ -3521,6 +5232,8 @@ def run_roadmap_pipeline(
                         initial_default_verify_cmd=initial_default_verify_cmd,
                         initial_plan_flags=initial_plan_flags,
                         initial_checkpoint_flags=initial_checkpoint_flags,
+                        initial_header_scope_paths=initial_header_scope_paths,
+                        initial_header_handoff_dir=initial_header_handoff_dir,
                         verify_cmd=verify_cmd,
                         verify_skip_reason=verify_skip_reason,
                         payload=payload,
@@ -3564,17 +5277,22 @@ def run_roadmap_pipeline(
                         report["overall_status"] = "all_done"
                         return 0, report
                     report["stopped_stage_id"] = budget_meta.next_stage.stage_id
+                    no_commit_hint = (
+                        "（当前为不自动提交模式，续跑下一批可附加 --resume-dirty 或先手动提交）"
+                        if not commit_enabled
+                        else ""
+                    )
                     if duration_hit:
                         report["overall_status"] = "max_duration_reached"
                         report["stopped_reason"] = (
                             f"已达到总时长上限 --max-duration={args.max_duration}s（已用 {elapsed_now:.1f}s），"
-                            f"下一待执行阶段为 {budget_meta.next_stage.stage_id}。"
+                            f"下一待执行阶段为 {budget_meta.next_stage.stage_id}。{no_commit_hint}"
                         )
                     else:
                         report["overall_status"] = "max_tokens_reached"
                         report["stopped_reason"] = (
                             f"已达到总 Token 预算上限 --max-tokens={args.max_tokens}（已累计 {report['total_tokens']}），"
-                            f"下一待执行阶段为 {budget_meta.next_stage.stage_id}。"
+                            f"下一待执行阶段为 {budget_meta.next_stage.stage_id}。{no_commit_hint}"
                         )
                     return 0, report
 
@@ -3588,10 +5306,15 @@ def run_roadmap_pipeline(
             if final_meta.next_stage.state == "all_done":
                 report["overall_status"] = "all_done"
             else:
+                no_commit_hint = (
+                    "（当前为不自动提交模式，续跑下一批可附加 --resume-dirty 或先手动提交）"
+                    if not commit_enabled
+                    else ""
+                )
                 report["overall_status"] = "max_stages_reached"
                 report["stopped_reason"] = (
                     f"已达到单批上限 --max-stages={args.max_stages}，下一待执行阶段为 "
-                    f"{final_meta.next_stage.stage_id}。"
+                    f"{final_meta.next_stage.stage_id}。{no_commit_hint}"
                 )
             return 0, report
     except KeyboardInterrupt as exc:
@@ -3622,11 +5345,38 @@ def run_roadmap_pipeline(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Antigravity Roadmap 自动推进器：逐阶段拉起全新 agy 进程并在门禁校验后本地提交。"
+        description="Antigravity Roadmap 自动推进器：支持 Git 与 SVN 仓库、多 Roadmap 指定与模块作用域隔离。"
     )
-    parser.add_argument("--repo", default=".", help="目标 Git 仓库路径（默认当前目录）")
+    parser.add_argument("--repo", default=".", help="目标 Git 仓库根目录或 SVN 工作副本路径（默认当前目录）")
+    parser.add_argument("--vcs", default=None, choices=VCS_TYPES, help="版本控制类型：auto（默认自动检测）/ git / svn")
+    parser.add_argument("--svn-bin", default="svn", help="svn 可执行文件路径（默认 svn）")
     parser.add_argument("--config", default=None, help="项目配置路径，相对目标仓库（默认 .roadmap-runner.json）")
-    parser.add_argument("--roadmap", default=None, help="Roadmap 相对路径（默认 docs/Roadmap.md）")
+    parser.add_argument(
+        "--roadmap",
+        default=None,
+        help="目标 Roadmap 文件路径（仓库内相对路径或仓内绝对路径，默认 docs/Roadmap.md）",
+    )
+    parser.add_argument(
+        "--handoff-dir",
+        default=None,
+        help="交接文档目录相对路径（不传时按 Roadmap 位置自动隔离，默认 docs/Roadmap.md -> docs/handoff）",
+    )
+    parser.add_argument(
+        "--scope",
+        action="append",
+        default=[],
+        help="独立模块允许写入的仓库内相对路径前缀（可重复传入；启用后自动隔离作用域外已有未提交改动）",
+    )
+    parser.add_argument(
+        "--no-commit",
+        action="store_true",
+        help="仅在本地推进阶段并执行全部验证门禁，不自动执行 git commit（SVN 仓库默认始终不自动提交）",
+    )
+    parser.add_argument(
+        "--list-roadmaps",
+        action="store_true",
+        help="只读扫描并列出仓库内所有候选 Roadmap 文档及其进度/作用域（不调用 agy、不改文件）",
+    )
     parser.add_argument(
         "--max-stages",
         type=int,
@@ -3672,12 +5422,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-main",
         action="store_true",
-        help="显式允许在 main / master 分支执行本地自动提交",
+        help="显式允许在 Git main / master 分支执行本地自动提交",
     )
     parser.add_argument(
         "--resume-dirty",
         action="store_true",
-        help="允许在脏工作区续跑，并自动向首轮 Worker 注入半成品盘点提醒",
+        help="允许在脏工作区（或模块作用域内已有改动时）续跑，并自动向首轮 Worker 注入盘点提醒",
     )
     parser.add_argument(
         "--dangerously-skip-permissions",
@@ -3722,11 +5472,40 @@ def print_summary(report: dict[str, Any]) -> None:
     status = report.get("overall_status", "unknown")
     lint_result = report.get("lint")
     roadmap_rel = report.get("roadmap", "docs/Roadmap.md")
+    vcs_type = report.get("vcs", "")
+    scope_paths = report.get("scope_paths") or []
+    handoff_dir = report.get("handoff_dir", "")
+
+    if status == "roadmaps_listed":
+        items = report.get("roadmaps") or []
+        safe_print(
+            f"[ROADMAPS] vcs={vcs_type or 'unknown'} | branch={report.get('branch', '')} | count={len(items)}"
+        )
+        if not items:
+            safe_print("  （未发现任何包含 roadmap 字样的 Markdown 文档，可通过 --roadmap 显式指定任意文档路径）")
+            return
+        for item in items:
+            scope_str = ",".join(item.get("scope_paths") or []) or "<full-repo>"
+            next_id = item.get("next_stage_id") or item.get("state", "")
+            safe_print(
+                f"  - {item['path']} | next={next_id} | "
+                f"pending={item.get('pending', 0)}, done={item.get('done', 0)}, blocked={item.get('blocked', 0)} | "
+                f"scope={scope_str} | handoff={item.get('handoff_dir', '')}"
+            )
+        return
 
     if status in ("lint_passed", "lint_failed"):
         summary = (lint_result or {}).get("summary", {})
+        extra = []
+        if vcs_type:
+            extra.append(f"vcs={vcs_type}")
+        if scope_paths:
+            extra.append(f"scope={','.join(scope_paths)}")
+        if handoff_dir:
+            extra.append(f"handoff={handoff_dir}")
+        extra_str = (" | " + " | ".join(extra)) if extra else ""
         safe_print(
-            f"[LINT] Roadmap: {roadmap_rel} | "
+            f"[LINT] Roadmap: {roadmap_rel}{extra_str} | "
             f"pending={summary.get('pending', 0)}, done={summary.get('done', 0)}, "
             f"blocked={summary.get('blocked', 0)}, cancelled={summary.get('cancelled', 0)}, "
             f"malformed={summary.get('malformed', 0)}"
@@ -3770,9 +5549,21 @@ def print_summary(report: dict[str, Any]) -> None:
             if perms
             else ""
         )
+        commit_enabled = report.get("commit_enabled", True)
+        commit_mode = (
+            "git-scoped"
+            if (commit_enabled and (scope_paths or report.get("ignored_dirty_count", 0)))
+            else "git-all"
+            if commit_enabled
+            else f"none({vcs_type or 'no-commit'})"
+        )
+        scope_display = ",".join(scope_paths) if scope_paths else "<full-repo>"
+        ignored_dirty = report.get("ignored_dirty_count", 0)
         safe_print(
-            f"[DRY-RUN] 下一阶段: {stage.get('stage_id')} | 分支: {branch_display} | "
-            f"Roadmap: {roadmap_rel} | 独立复验: {verify_display}{perm_str}{limit_str}"
+            f"[DRY-RUN] 下一阶段: {stage.get('stage_id')} | VCS: {vcs_type or 'git'} | 分支: {branch_display} | "
+            f"Roadmap: {roadmap_rel} | 交接目录: {handoff_dir} | 作用域: {scope_display} | "
+            f"提交模式: {commit_mode} | 隔离作用域外改动: {ignored_dirty} | "
+            f"独立复验: {verify_display}{perm_str}{limit_str}"
         )
         if perms.get("dangerously_skip_permissions"):
             safe_print(
@@ -3796,9 +5587,16 @@ def print_summary(report: dict[str, Any]) -> None:
         if perms
         else ""
     )
+    scope_part = f" | scope={','.join(scope_paths)}" if scope_paths else ""
+    ignored_part = (
+        f" | ignored_dirty={report.get('ignored_dirty_count', 0)}"
+        if report.get("ignored_dirty_count", 0)
+        else ""
+    )
     safe_print(
-        f"[SUMMARY] status={status} | branch={report.get('branch')}{perm_summary} | "
-        f"committed={len(report.get('stages_committed', []))} | total_tokens={report.get('total_tokens', 0)}"
+        f"[SUMMARY] status={status} | vcs={vcs_type or 'git'} | branch={report.get('branch')}"
+        f"{scope_part}{ignored_part}{perm_summary} | "
+        f"completed={len(report.get('stages_committed', []))} | total_tokens={report.get('total_tokens', 0)}"
     )
     if report.get("branch_policy_warning"):
         safe_print(f"[BRANCH] 策略提示：{report['branch_policy_warning']}")
@@ -3808,10 +5606,17 @@ def print_summary(report: dict[str, Any]) -> None:
             if item.get("verify_status") == "skipped" and item.get("verify_skip_reason")
             else ""
         )
+        hash_display = item["commit_hash"] if item.get("committed", True) else "[uncommitted]"
         safe_print(
-            f"  - {item['stage_id']}: {item['commit_hash']} {item['commit_message']} "
+            f"  - {item['stage_id']}: {hash_display} {item['commit_message']} "
             f"(handoff: {item['handoff_doc']}){skip_note}"
         )
+    if not report.get("commit_enabled", True) and report.get("touched_files"):
+        touched = report["touched_files"]
+        preview = ", ".join(touched[:15])
+        if len(touched) > 15:
+            preview += f" 等共 {len(touched)} 个文件"
+        safe_print(f"[TOUCHED] 本次本地改动文件（未自动提交）：{preview}")
     if report.get("stopped_reason"):
         safe_print(f"[STOP] {report['stopped_reason']}")
     if status == "blocked" and report.get("roadmap_marked_blocked") is False:
@@ -3827,6 +5632,15 @@ def print_summary(report: dict[str, Any]) -> None:
         _print_lint_issues(roadmap_rel, lint_result, prefix="LINT-")
 
 
+def _find_enclosing_vcs_root_fallback(repo_path: Path) -> Path:
+    """当流水线在 detect_vcs 前提前失败时，向上探测最近的 .svn/.git 根目录用于拦截仓内战报写入。"""
+    cur = repo_path.resolve()
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists() or (candidate / ".svn").is_dir():
+            return candidate
+    return cur
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     parser = build_arg_parser()
@@ -3835,20 +5649,28 @@ def main(argv: list[str] | None = None) -> int:
     if args.report_json:
         report_path = Path(args.report_json)
         repo_path = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+        wc_root_str = str(report.get("wc_root") or "").strip()
+        wc_root_path = Path(wc_root_str).resolve() if wc_root_str else repo_path
+        if wc_root_path == repo_path and repo_path.is_dir():
+            wc_root_path = _find_enclosing_vcs_root_fallback(repo_path)
         try:
             git_dir = get_git_dir(repo_path) if repo_path.is_dir() else None
         except RuntimeError:
             git_dir = None
+        inside_repo = _is_report_path_inside_repo(report_path, repo_path, git_dir) or (
+            wc_root_path != repo_path
+            and _is_report_path_inside_repo(report_path, wc_root_path, git_dir)
+        )
         if report.get("lock_conflict"):
             safe_print(
                 f"[WARN] 检测到仓库锁冲突，为避免覆写运行中主实例的战报，已跳过写入 --report-json：{args.report_json}",
                 file=sys.stderr,
                 flush=True,
             )
-        elif _is_report_path_inside_repo(report_path, repo_path, git_dir):
+        elif inside_repo:
             safe_print(
-                f"[WARN] --report-json 位于目标仓库内（{report_path}），"
-                "已拦截收尾写入以避免污染工作区或被 git add -A 误提交；建议改放系统临时目录。",
+                f"[WARN] --report-json 位于目标仓库/工作副本内（{report_path}），"
+                "已拦截收尾写入以避免污染工作区或被误提交；建议改放系统临时目录。",
                 file=sys.stderr,
                 flush=True,
             )
