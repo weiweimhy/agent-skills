@@ -288,6 +288,12 @@ MANUAL_HINT_RE = re.compile(
     r"(?:手动|人工操作|人工点击|人工登录|人工确认|人工审批|肉眼|目测|截图核对|真机|实机|扫码|弹窗确认|点击界面|\bGUI\b|\bmanual(?:ly)?\b|\bhuman\s+approval\b)",
     re.IGNORECASE,
 )
+NO_SPEC_COVERAGE_MIN_STAGES = 3
+ROADMAP_STAGE_DETAIL_LINE_THRESHOLD = 30
+MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}(?:\s|$)")
+MD_THEMATIC_BREAK_RE = re.compile(r"^\s{0,3}([-*_])(?:\s*\1){2,}\s*$")
+MD_SETEXT_UNDERLINE_RE = re.compile(r"^\s{0,3}(?:=+|-+)\s*$")
+MD_NON_SETEXT_TEXT_RE = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|>|#{1,6}(?:\s|$)|<!--)")
 
 
 @dataclasses.dataclass
@@ -1788,6 +1794,69 @@ def _describe_malformed_stage_reason(rest: str) -> str:
     return "未满足 `- [ ] **<StageID>** 任务描述` 格式"
 
 
+def _count_effective_stage_detail_lines(lines: list[str]) -> int:
+    """统计阶段下方有效正文行数：忽略空行与非代码块内的单行/多行 HTML 注释，围栏代码块内容按非空行计入。"""
+    count = 0
+    in_comment = False
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_max_close_indent = 3
+
+    for raw_line in lines:
+        if in_fence:
+            stripped = raw_line.strip()
+            leading = len(raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))].expandtabs(4))
+            if (
+                leading <= fence_max_close_indent
+                and stripped
+                and set(stripped) == {fence_char}
+                and len(stripped) >= fence_len
+            ):
+                in_fence = False
+            if stripped:
+                count += 1
+            continue
+
+        if not in_comment:
+            fence_match = FENCE_OPEN_RE.match(raw_line)
+            if fence_match:
+                marker = fence_match.group("marker")
+                info = fence_match.group("info")
+                if marker[0] != "`" or "`" not in info:
+                    prefix = fence_match.group("prefix")
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    fence_max_close_indent = len(prefix.expandtabs(4)) + 3
+                    count += 1
+                    continue
+
+        pos = 0
+        visible_chunks: list[str] = []
+        n = len(raw_line)
+        while pos < n:
+            if in_comment:
+                end_idx = raw_line.find("-->", pos)
+                if end_idx == -1:
+                    pos = n
+                else:
+                    in_comment = False
+                    pos = end_idx + 3
+            else:
+                start_idx = raw_line.find("<!--", pos)
+                if start_idx == -1:
+                    visible_chunks.append(raw_line[pos:])
+                    pos = n
+                else:
+                    visible_chunks.append(raw_line[pos:start_idx])
+                    in_comment = True
+                    pos = start_idx + 4
+        if "".join(visible_chunks).strip():
+            count += 1
+    return count
+
+
 def lint_roadmap_text(
     repo: Path,
     roadmap_path: Path,
@@ -1826,14 +1895,42 @@ def lint_roadmap_text(
     seen_any_stage = False
     active_stage_indent: int | None = None
     active_stage_id = ""
+    pending_non_plan_count = 0
+    pending_non_plan_with_spec_count = 0
+    active_detail_stage: tuple[str, int, str] | None = None
+    prev_setext_text_lineno: int | None = None
+
+    def _flush_detail_stage(end_lineno_exclusive: int) -> None:
+        nonlocal active_detail_stage
+        if active_detail_stage is None:
+            return
+        detail_stage_id, start_lineno, detail_snippet = active_detail_stage
+        active_detail_stage = None
+        end_idx = max(start_lineno, min(end_lineno_exclusive - 1, len(raw_lines)))
+        effective_lines = _count_effective_stage_detail_lines(raw_lines[start_lineno:end_idx])
+        if effective_lines > ROADMAP_STAGE_DETAIL_LINE_THRESHOLD:
+            issues.append(
+                LintIssue(
+                    severity="warning",
+                    code="roadmap_detail_heavy",
+                    line=start_lineno,
+                    message=(
+                        f"阶段 `{detail_stage_id}` 未关联 `Spec:` 且下方包含 {effective_lines} 行正文"
+                        f"（阈值 {ROADMAP_STAGE_DETAIL_LINE_THRESHOLD} 行），建议将模块设计与实现细节下沉至 `docs/specs/` 并链接"
+                    ),
+                    snippet=detail_snippet,
+                )
+            )
 
     for lineno, raw_line in enumerate(visible_text.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
+            prev_setext_text_lineno = None
             continue
 
         cb_match = CHECKBOX_LINE_RE.match(raw_line)
         if cb_match:
+            prev_setext_text_lineno = None
             indent_len = len(cb_match.group("indent").expandtabs(4))
             bullet = cb_match.group("bullet")
             mark = cb_match.group("mark")
@@ -1843,6 +1940,7 @@ def lint_roadmap_text(
 
             if bullet != "-":
                 if mark in (" ", "!") or (mark == "" and "**" in rest):
+                    _flush_detail_stage(lineno)
                     counts["malformed"] += 1
                     issues.append(
                         LintIssue(
@@ -1860,6 +1958,7 @@ def lint_roadmap_text(
 
             if mark == "":
                 if "**" in rest:
+                    _flush_detail_stage(lineno)
                     counts["malformed"] += 1
                     issues.append(
                         LintIssue(
@@ -1873,6 +1972,7 @@ def lint_roadmap_text(
                 continue
 
             if mark in (" ", "!"):
+                _flush_detail_stage(lineno)
                 stage_match = (
                     STAGE_PENDING_RE.match(raw_line)
                     if mark == " "
@@ -1945,6 +2045,13 @@ def lint_roadmap_text(
                         )
 
                 spec_match = STAGE_SPEC_LINK_RE.search(line)
+                has_spec_intent = bool(spec_match or STAGE_SPEC_LABEL_RE.search(line_plain))
+                if not is_plan:
+                    pending_non_plan_count += 1
+                    if has_spec_intent:
+                        pending_non_plan_with_spec_count += 1
+                if not has_spec_intent:
+                    active_detail_stage = (stage_id, lineno, line)
                 if spec_match:
                     raw_target = spec_match.group(1)
                     resolved_spec = resolve_doc_relative_path(repo, roadmap_path.parent, raw_target)
@@ -2052,6 +2159,7 @@ def lint_roadmap_text(
             elif mark in ("x", "X", "-"):
                 inactive_match = STAGE_INACTIVE_RE.match(raw_line)
                 if inactive_match:
+                    _flush_detail_stage(lineno)
                     seen_any_stage = True
                     if mark == "-":
                         counts["cancelled"] += 1
@@ -2072,6 +2180,7 @@ def lint_roadmap_text(
                         seen_ids[stage_id] = lineno
             else:
                 if "**" in rest:
+                    _flush_detail_stage(lineno)
                     issues.append(
                         LintIssue(
                             severity="warning",
@@ -2082,6 +2191,19 @@ def lint_roadmap_text(
                         )
                     )
             continue
+
+        if prev_setext_text_lineno is not None and MD_SETEXT_UNDERLINE_RE.match(raw_line):
+            _flush_detail_stage(prev_setext_text_lineno)
+            prev_setext_text_lineno = None
+        elif MD_HEADING_RE.match(raw_line) or MD_THEMATIC_BREAK_RE.match(raw_line):
+            _flush_detail_stage(lineno)
+            prev_setext_text_lineno = None
+        else:
+            leading_ws = len(raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))].expandtabs(4))
+            if leading_ws <= 3 and not MD_NON_SETEXT_TEXT_RE.match(raw_line):
+                prev_setext_text_lineno = lineno
+            else:
+                prev_setext_text_lineno = None
 
         if active_stage_indent is not None:
             line_indent = len(raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))].expandtabs(4))
@@ -2227,6 +2349,21 @@ def lint_roadmap_text(
                             snippet=line,
                         )
                     )
+
+    _flush_detail_stage(len(raw_lines) + 1)
+
+    if pending_non_plan_count >= NO_SPEC_COVERAGE_MIN_STAGES and pending_non_plan_with_spec_count == 0:
+        issues.append(
+            LintIssue(
+                severity="warning",
+                code="no_spec_coverage",
+                line=0,
+                message=(
+                    f"存在 {pending_non_plan_count} 个未完成的非 `[PLAN]` 阶段且全部未关联 `Spec:`，"
+                    "建议将模块设计与实现细节下沉至 `docs/specs/` 并逐阶段链接（允许多个阶段共用同一模块 Spec；极简纯索引可忽略）"
+                ),
+            )
+        )
 
     if config_verify_cmd.strip().lower() == "none":
         issues.append(
@@ -4465,7 +4602,11 @@ def _run_commit_gates_and_commit(
         commit_enabled=commit_enabled,
     )
     if not reason and cur_branch != initial_branch:
-        reason = f"分支/路径已从启动态 '{initial_branch}' 切换为 '{cur_branch}'，禁止继续。"
+        reason = (
+            f"SVN 工作副本路径已从 '{initial_branch}' 切换为 '{cur_branch}'，禁止继续。"
+            if vcs.vcs_type == "svn"
+            else f"分支已从启动分支 '{initial_branch}' 切换为 '{cur_branch}'，禁止提交。"
+        )
     if not reason and get_vcs_head_state(vcs, targets=head_targets) != stage_start_head:
         reason = (
             "阶段起始 SVN 基线版本/URL 已改变，禁止继续。"

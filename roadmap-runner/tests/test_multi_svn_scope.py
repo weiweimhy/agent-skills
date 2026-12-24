@@ -8,14 +8,11 @@ from pathlib import Path
 from unittest import mock
 from xml.sax.saxutils import escape
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-RUNNER_SCRIPT = REPO_ROOT / "roadmap-runner" / "scripts" / "run_roadmap.py"
+SKILL_ROOT = Path(__file__).resolve().parent.parent
+if str(SKILL_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(SKILL_ROOT / "scripts"))
 
-spec = importlib.util.spec_from_file_location("run_roadmap", RUNNER_SCRIPT)
-assert spec is not None and spec.loader is not None
-rr = importlib.util.module_from_spec(spec)
-sys.modules["run_roadmap"] = rr
-spec.loader.exec_module(rr)
+import run_roadmap as rr  # noqa: E402
 
 
 def _git(repo: Path, *args: str) -> str:
