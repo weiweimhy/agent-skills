@@ -19,9 +19,9 @@ description: Search, read, create, organize, revise, and validate Markdown notes
 - **查具体实体、排障记录或跨目录交集**：使用内置只读脚本，逐层收窄、一旦定位明确即停止，避免整库读入上下文：
 
 ```powershell
-& "$PSScriptRoot\scripts\Find-TibishuNotes.ps1" -Stage Names -Query "关键词"
-& "$PSScriptRoot\scripts\Find-TibishuNotes.ps1" -Stage Headers -Query "关键词" -Category "项目实践" -Tag "故障复盘" -ExcludeHidden
-& "$PSScriptRoot\scripts\Find-TibishuNotes.ps1" -Stage Content -Query "词1 词2"
+pwsh -NoProfile -File "<skill-dir>/scripts/Find-TibishuNotes.ps1" -Stage Names -Query "关键词"
+pwsh -NoProfile -File "<skill-dir>/scripts/Find-TibishuNotes.ps1" -Stage Headers -Query "关键词" -Category "项目实践" -Tag "故障复盘" -ExcludeHidden
+pwsh -NoProfile -File "<skill-dir>/scripts/Find-TibishuNotes.ps1" -Stage Content -Query "词1 词2"
 ```
 
 - `Names`：仅匹配目录名与文件名（默认排除 `.git`/`.agents`/根 `AGENTS.md`，入口页同分优先；支持配合 `-Category`/`-Tag`/`-ExcludeHidden`）。
@@ -56,7 +56,7 @@ description: Search, read, create, organize, revise, and validate Markdown notes
 每次新增或修改笔记后，对变更文件执行内置校验脚本（校验 front matter 结构、单 H1、非标准扩展，并在可用时调用 `markdownlint-cli2`）：
 
 ```powershell
-& "$PSScriptRoot\scripts\Validate-TibishuNote.ps1" -Path "<absolute-note-path>" -RequireBlogFrontMatter
+pwsh -NoProfile -File "<skill-dir>/scripts/Validate-TibishuNote.ps1" -Path "<absolute-note-path>" -RequireBlogFrontMatter
 ```
 
 - 修订无历史 Blog header 的既有笔记且用户未要求补 header 时，可省略 `-RequireBlogFrontMatter`。

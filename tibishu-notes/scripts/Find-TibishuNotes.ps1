@@ -450,7 +450,7 @@ switch ($Stage) {
                 if ($currentHits.Count -eq 0) { break }
                 $currentHits = @(
                     $currentHits | Where-Object {
-                        $null -ne (Select-String -LiteralPath $_ -SimpleMatch -CaseSensitive:$false -Pattern $term -List)
+                        $null -ne (Select-String -LiteralPath $_ -Encoding utf8 -SimpleMatch -CaseSensitive:$false -Pattern $term -List)
                     }
                 )
             }

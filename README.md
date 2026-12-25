@@ -86,8 +86,10 @@ pwsh ./scripts/validate-skills.ps1
 校验脚本会检查：
 
 - 发现的每个 `SKILL.md` 均位于一级技能目录。
-- frontmatter 只使用 `name` 和 `description`，且 `name` 与目录名一致。
-- `SKILL.md` 行数不超预算（防止提示词膨胀），且 `SKILL.md` 与 `agents/*.yaml` 不含硬编码的个人绝对路径。
+- frontmatter 只使用 `name` 和 `description`（含严格 YAML 标量引号安全与重复键校验），且 `name` 与目录名一致。
+- `SKILL.md` 行数不超预算（防止提示词膨胀），且 `SKILL.md`、`agents/*.yaml` 与 `references/**/*.md` 不含硬编码的个人绝对路径。
+- 内部相对 Markdown 链接、技能内本地脚本/参考路径引用与命令行示例（禁止无效 `$PSScriptRoot`）真实可达。
+- 全仓 `.ps1` / `.py` / `.mjs` / `.json` 文件的 UTF-8 编码与语法正确性（可传 `-SkipScriptSyntax` 跳过）。
 - `SKILLS.md` 活跃清单与实际技能目录完全一致。
 
 源仓库推送到远端后，可用安全同步脚本快进更新个人部署 clone（遵循 [AGENTS.md](AGENTS.md)，遇到与源库不同的本地改动会自动中止保护）：

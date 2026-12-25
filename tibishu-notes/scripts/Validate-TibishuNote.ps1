@@ -61,15 +61,27 @@ if ($fmMatch.Success) {
 
 # Inspect Markdown body outside fenced code blocks
 $inFence = $false
+$fenceChar = ''
+$fenceLen = 0
 $h1Count = 0
 $lineNumber = 0
 foreach ($line in ($body -split '\r?\n')) {
     $lineNumber++
-    if ($line -match '^\s*(`{3,}|~{3,})') {
-        $inFence = -not $inFence
-        continue
-    }
-    if ($inFence) {
+    if (-not $inFence) {
+        if ($line -match '^\s*(`{3,}|~{3,})') {
+            $marker = $Matches[1]
+            $inFence = $true
+            $fenceChar = $marker.Substring(0, 1)
+            $fenceLen = $marker.Length
+            continue
+        }
+    } else {
+        $closePattern = '^\s*' + [regex]::Escape($fenceChar) + '{' + $fenceLen + ',}\s*$'
+        if ($line -match $closePattern) {
+            $inFence = $false
+            $fenceChar = ''
+            $fenceLen = 0
+        }
         continue
     }
     if ($line -match '^#\s+\S') {

@@ -18,7 +18,7 @@ $json = @{ entries = @($entry) } | ConvertTo-Json -Depth 4
 if ([IO.File]::Exists($file)) {
     $current = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json -AsHashtable
     foreach ($item in $current.entries) {
-        if ($item.path -and [IO.Path]::GetFullPath($item.path, [IO.Path]::GetDirectoryName($file)) -eq $root) {
+        if ($item.path -and [IO.Path]::GetFullPath($item.path, [IO.Path]::GetDirectoryName($file)).TrimEnd('\', '/') -eq $root.TrimEnd('\', '/')) {
             Write-Output "Already registered in $file (existing filters preserved)"
             return
         }

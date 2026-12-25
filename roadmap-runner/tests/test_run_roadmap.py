@@ -924,7 +924,7 @@ class TestBatchOne(TempGitRepoMixin, unittest.TestCase):
         self.assertEqual(rr.resolve_doc_relative_path(repo, repo, "../outside"), "")
         self.assertIn("项目受保护", rr.check_branch_policy("main", ["main"], [], True))
         for prefix in [".", "./", "/"]:
-            (repo / ".roadmap-runner.json").write_text(json.dumps({"forbid_paths": [prefix]}))
+            (repo / ".roadmap-runner.json").write_text(json.dumps({"forbid_paths": [prefix]}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "forbid_paths"):
                 rr.load_repo_config(repo)
         for filename in [".envrc", "sub/.env_prod", ".ENV"]:
@@ -953,10 +953,10 @@ class TestBatchOne(TempGitRepoMixin, unittest.TestCase):
             data = json.loads(lock.lock_path.read_bytes())
             self.assertEqual(data["token"], lock.token)
             data["token"] = "another-acquisition"
-            lock.lock_path.write_text(json.dumps(data))
+            lock.lock_path.write_text(json.dumps(data), encoding="utf-8")
             lock.release()
             self.assertTrue(lock.lock_path.exists())
-            lock.lock_path.write_text('{"pid":0}')
+            lock.lock_path.write_text('{"pid":0}', encoding="utf-8")
             gc = lock.lock_path.with_name(".roadmap-runner.lock.gc")
             gc.touch()
             with self.assertRaises(RuntimeError):

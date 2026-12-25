@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 $ErrorActionPreference = "Stop"
@@ -39,6 +39,20 @@ try {
     $jsonOut = & $scriptPath -RepoPath $tempRepo -AsJson | ConvertFrom-Json
     if ($jsonOut.HeadSubject -ne "chore: init") {
         throw "Unexpected HeadSubject in JSON output: $($jsonOut.HeadSubject)."
+    }
+
+    # Regression: non-ASCII / Chinese filenames and commit subjects must not be octal-escaped or mojibaked
+    Set-Content -LiteralPath (Join-Path $tempRepo "中文变更.md") -Value "内容" -Encoding utf8
+    & git -C $tempRepo add "中文变更.md" | Out-Null
+    & git -C $tempRepo commit -q -m "docs: 新增中文文档" | Out-Null
+    Set-Content -LiteralPath (Join-Path $tempRepo "未跟踪中文.md") -Value "草稿" -Encoding utf8
+
+    $zhSnap = & $scriptPath -RepoPath $tempRepo
+    if ($zhSnap.HeadSubject -ne "docs: 新增中文文档") {
+        throw "Expected UTF-8 Chinese HeadSubject, got: $($zhSnap.HeadSubject)"
+    }
+    if ($zhSnap.Untracked -notcontains "未跟踪中文.md") {
+        throw "Expected unescaped Chinese filename in Untracked, got: $($zhSnap.Untracked -join ', ')"
     }
 
     [PSCustomObject]@{

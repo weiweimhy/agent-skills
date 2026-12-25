@@ -14,11 +14,40 @@ $resolved = (Resolve-Path -LiteralPath $RepoPath).Path
 
 function Invoke-Git {
     param([string[]]$Arguments)
-    $output = & git -C $resolved @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        return $null
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = "git"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $psi.ArgumentList.Add("-c")
+    $psi.ArgumentList.Add("core.quotepath=false")
+    $psi.ArgumentList.Add("-C")
+    $psi.ArgumentList.Add($resolved)
+    foreach ($arg in $Arguments) {
+        $psi.ArgumentList.Add($arg)
     }
-    return @($output)
+
+    $proc = [System.Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) {
+            return $null
+        }
+        $stdout = $outTask.Result
+        if ([string]::IsNullOrEmpty($stdout)) {
+            return @()
+        }
+        return @($stdout -split '\r?\n' | Where-Object { $_ -ne '' })
+    } finally {
+        $proc.Dispose()
+    }
 }
 
 $topLevel = Invoke-Git -Arguments @("rev-parse", "--show-toplevel")
@@ -27,6 +56,9 @@ if (-not $topLevel -or $topLevel.Count -eq 0) {
 }
 
 $branch = (Invoke-Git -Arguments @("rev-parse", "--abbrev-ref", "HEAD")) -join ""
+if ([string]::IsNullOrWhiteSpace($branch)) {
+    $branch = (Invoke-Git -Arguments @("branch", "--show-current")) -join ""
+}
 $headSha = (Invoke-Git -Arguments @("rev-parse", "--short", "HEAD")) -join ""
 $headSubject = (Invoke-Git -Arguments @("log", "-1", "--pretty=%s")) -join ""
 $upstream = (Invoke-Git -Arguments @("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")) -join ""

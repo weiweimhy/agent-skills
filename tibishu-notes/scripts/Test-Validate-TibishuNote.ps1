@@ -34,6 +34,34 @@ echo ok
         throw "Expected valid note to pass, got issues: $($res.Issues -join '; ')"
     }
 
+    # Regression: nested 3-backtick fence inside 4-backtick outer fence must not exit fence early
+    $nestedFenceNote = Join-Path $tempDir "nested-fence.md"
+    Set-Content -LiteralPath $nestedFenceNote -Encoding utf8 -Value @'
+---
+title: "嵌套代码围栏测试"
+description: ""
+date: "2026-12-26"
+image: ""
+hidden: false
+draft: false
+categories: []
+tags: []
+---
+
+# 嵌套代码围栏测试
+
+````markdown
+```bash
+# inside inner fence
+```
+# still inside 4-backtick outer fence (not a second H1)
+````
+'@
+    $nestedRes = & $validator -Path $nestedFenceNote -RequireBlogFrontMatter -SkipMarkdownLint
+    if (-not $nestedRes.Passed) {
+        throw "Expected nested-fence note to pass, got issues: $($nestedRes.Issues -join '; ')"
+    }
+
     $badNote = Join-Path $tempDir "bad.md"
     Set-Content -LiteralPath $badNote -Encoding utf8 -Value @'
 ---

@@ -1,6 +1,6 @@
 ---
 name: session-handoff
-description: Produce or verify structured cross-session/cross-host handoffs: Git-backed code workspace records (Mode A) or milestone spec handoffs for visual, research, and design tasks (Mode B). Use when pausing, switching windows/hosts, or sealing a milestone.
+description: "Produce or verify structured cross-session/cross-host handoffs: Git-backed code workspace records (Mode A) or milestone spec handoffs for visual, research, and design tasks (Mode B). Use when pausing, switching windows/hosts, or sealing a milestone."
 ---
 
 # 跨会话与跨宿主交接
@@ -16,7 +16,7 @@ description: Produce or verify structured cross-session/cross-host handoffs: Git
 1. 先运行内置只读脚本采集仓库真实快照，不凭记忆手写提交哈希、分支或改动列表：
 
    ```powershell
-   & "$PSScriptRoot\scripts\Get-HandoffSnapshot.ps1"
+   pwsh -NoProfile -File "<skill-dir>/scripts/Get-HandoffSnapshot.ps1"
    ```
 
 2. 按以下五段输出简洁交接记录（无内容项显式写“无”，不省略）：

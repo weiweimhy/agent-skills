@@ -262,7 +262,7 @@ if ($CheckAntigravity) {
         $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json -AsHashtable
         $registered = $false
         foreach ($item in $manifest.entries) {
-            if ($item.path -and [IO.Path]::GetFullPath($item.path, [IO.Path]::GetDirectoryName($manifestPath)).Equals($deployRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ($item.path -and [IO.Path]::GetFullPath($item.path, [IO.Path]::GetDirectoryName($manifestPath)).TrimEnd('\', '/').Equals($deployRoot.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
                 $registered = $true
                 break
             }
